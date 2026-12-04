@@ -6848,6 +6848,33 @@ CREATE TABLE `search_term_redirect`
 ) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
 
 -- ---------------------------------------------------------------------
+-- search_log
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `search_log`;
+
+CREATE TABLE `search_log`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `term` VARCHAR(255) NOT NULL,
+    `lang_id` INTEGER NOT NULL,
+    `result_count` INTEGER NOT NULL,
+    `search_key` VARCHAR(32) NOT NULL,
+    `converted` TINYINT DEFAULT 0 NOT NULL,
+    `created_at` DATETIME NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `search_log_search_key_UNIQUE` (`search_key`),
+    INDEX `idx_search_log_created_at` (`created_at`),
+    INDEX `idx_search_log_lang_term` (`lang_id`, `term`, `created_at`, `result_count`, `converted`),
+    INDEX `fi_search_log_lang_id` (`lang_id`),
+    CONSTRAINT `fk_search_log_lang_id`
+        FOREIGN KEY (`lang_id`)
+        REFERENCES `lang` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
 -- subscription_plan
 -- ---------------------------------------------------------------------
 
