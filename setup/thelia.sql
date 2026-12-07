@@ -1581,6 +1581,7 @@ CREATE TABLE `order_product`
     `updated_at` DATETIME,
     PRIMARY KEY (`id`),
     INDEX `idx_order_product_order_id` (`order_id`),
+    INDEX `idx_order_product_sale_elements_ref` (`product_sale_elements_ref`),
     CONSTRAINT `fk_order_product_order_id`
         FOREIGN KEY (`order_id`)
         REFERENCES `order` (`id`)
