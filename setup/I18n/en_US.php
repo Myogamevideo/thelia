@@ -1773,4 +1773,5 @@ return [
     'Share of the searches written in the search log, in percent (100 = all)' => 'Share of the searches written in the search log, in percent (100 = all)',
     'Days a search stays in the search log before the maintenance purge removes it' => 'Days a search stays in the search log before the maintenance purge removes it',
     'Search log' => 'Search log',
+    'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)' => 'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)',
 ];

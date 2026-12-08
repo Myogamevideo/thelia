@@ -1228,4 +1228,5 @@ return [
     'Your subscription {{ subscription_ref }} on {{ config("store_name") }} is cancelled' => 'Su suscripción {{ subscription_ref }} en {{ config("store_name") }} está cancelada',
     'Invitation to join a company, sent to the person invited' => 'Invitación a unirse a una empresa, enviada a la persona invitada',
     'Join {{ company_name }} on {{ config("store_name") }}' => 'Únase a {{ company_name }} en {{ config("store_name") }}',
+    'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)' => 'Número de productos que el panel lista con stock bajo, de 0 a 100 (5 si no es válido)',
 ];

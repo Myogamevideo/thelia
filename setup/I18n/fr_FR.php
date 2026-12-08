@@ -1645,4 +1645,5 @@ return [
     'Share of the searches written in the search log, in percent (100 = all)' => 'Part des recherches écrites dans le journal de recherche, en pourcentage (100 = toutes)',
     'Days a search stays in the search log before the maintenance purge removes it' => 'Nombre de jours pendant lesquels une recherche reste dans le journal avant que la purge de maintenance la supprime',
     'Search log' => 'Journal de recherche',
+    'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)' => 'Nombre de produits que le tableau de bord liste comme en stock bas, de 0 à 100 (5 si invalide)',
 ];
