@@ -118,7 +118,7 @@ final class ContentPublicationApiTest extends ApiTestCase
 
         $response = $this->jsonRequest('PATCH', '/api/admin/contents/'.$draft->getId(), [
             'publishAt' => '2026-12-01T09:00:00+00:00',
-            'unpublishAt' => '2026-12-08T09:00:00+00:00',
+            'unpublishAt' => '2099-12-08T09:00:00+00:00',
         ], $token, 'merge-patch+json');
 
         self::assertSame(200, $response->getStatusCode(), (string) $response->getContent());
