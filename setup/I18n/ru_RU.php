@@ -1603,4 +1603,5 @@ return [
     'Your subscription {{ subscription_ref }} on {{ config("store_name") }} is cancelled' => 'Ваша подписка {{ subscription_ref }} в {{ config("store_name") }} отменена',
     'Invitation to join a company, sent to the person invited' => 'Приглашение присоединиться к компании, отправленное приглашённому',
     'Join {{ company_name }} on {{ config("store_name") }}' => 'Присоединяйтесь к {{ company_name }} в {{ config("store_name") }}',
+    'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)' => 'Количество товаров с низким запасом, которое показывает панель управления, от 0 до 100 (5 при неверном значении)',
 ];

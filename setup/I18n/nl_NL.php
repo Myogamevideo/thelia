@@ -491,4 +491,5 @@ return [
     'Your subscription {{ subscription_ref }} on {{ config("store_name") }} is cancelled' => 'Uw abonnement {{ subscription_ref }} bij {{ config("store_name") }} is opgezegd',
     'Invitation to join a company, sent to the person invited' => 'Uitnodiging om zich bij een bedrijf aan te sluiten, verstuurd aan de uitgenodigde persoon',
     'Join {{ company_name }} on {{ config("store_name") }}' => 'Word lid van {{ company_name }} bij {{ config("store_name") }}',
+    'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)' => 'Aantal producten dat het dashboard toont als bijna uitverkocht, van 0 tot 100 (5 bij een ongeldige waarde)',
 ];
