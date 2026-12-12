@@ -421,11 +421,13 @@ CREATE TABLE `product_sale_elements`
     `preorder_limit` DOUBLE COMMENT 'units that can be sold below zero stock when out_of_stock_policy is 2',
     `restock_date` DATE COMMENT 'date the stock is expected again, shown on preorders',
     `low_stock_threshold` DOUBLE COMMENT 'stock level at or under which the shop owner is alerted; null: the shop-wide threshold',
+    `entered_restock_date` DATE COMMENT 'restock date the merchant entered; restock_date shows it again once no sent supplier order expects the combination',
     `min_quantity` DECIMAL(16,6) DEFAULT 1 NOT NULL COMMENT 'the smallest quantity a cart line of this combination may hold',
     `quantity_step` DECIMAL(16,6) DEFAULT 1 NOT NULL COMMENT 'the quantity of a cart line is a multiple of this step',
     `quantity_decimals` TINYINT DEFAULT 0 NOT NULL COMMENT 'how many decimals a quantity may carry: 0 sells by the piece, more sells by measure',
     `unit_quantity` DECIMAL(16,6) COMMENT 'what one unit sold contains, in unit_code (0.75 for a 75 cl bottle), NULL when no reference price is shown',
     `reference_unit_quantity` DECIMAL(16,6) COMMENT 'the quantity the reference price is given for, in unit_code (1 for a price per litre)',
+    `purchase_price` DECIMAL(16,6) COMMENT 'the unit cost of the combination, in the currency of the shop accounts; NULL: not entered (0 is a real cost). Never shown on the front',
     `unit_code` VARCHAR(16) COMMENT 'the normalized code of the unit of measure (kg, l, m...), NULL when the combination has none',
     `created_at` DATETIME,
     `updated_at` DATETIME,
@@ -764,6 +766,7 @@ CREATE TABLE `company`
     `notification_email` VARCHAR(255) COMMENT 'receives a copy of every e-mail about an order of the company',
     `internal_note` TEXT COMMENT 'a note for the shop administrators, never shown to the company',
     `billing_address_id` INTEGER COMMENT 'the address invoices of the company are made out to, NULL when none is chosen',
+    `approval_threshold` DECIMAL(16,6) COMMENT 'an order of a buyer of the company above this amount, taxes and delivery included, in the default currency, waits for an approver; NULL for no threshold',
     `created_at` TIMESTAMP NULL,
     `updated_at` TIMESTAMP NULL,
     PRIMARY KEY (`id`),
@@ -815,6 +818,7 @@ CREATE TABLE `company_customer`
     `order_limit` DECIMAL(16,6) COMMENT 'the most the buyer may spend on one order, taxes and delivery included, in the default currency; NULL for no limit',
     `period_limit` DECIMAL(16,6) COMMENT 'the most the buyer may spend over one period, taxes and delivery included, in the default currency; NULL for no limit',
     `period` VARCHAR(10) COMMENT 'the period period_limit counts over: week, month or year',
+    `approval_always` TINYINT DEFAULT 0 NOT NULL COMMENT '1 when every order of the buyer waits for an approver of the company',
     `created_at` TIMESTAMP NULL,
     `updated_at` TIMESTAMP NULL,
     PRIMARY KEY (`id`),
@@ -886,6 +890,437 @@ CREATE TABLE `company_departure`
         REFERENCES `company` (`id`)
         ON UPDATE RESTRICT
         ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- quote
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `quote`;
+
+CREATE TABLE `quote`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `ref` VARCHAR(45) NOT NULL COMMENT 'the reference shown to the buyer and the shop, allocated when the quote is created',
+    `customer_id` INTEGER NOT NULL COMMENT 'the account the quote was requested by, or created for',
+    `company_id` INTEGER COMMENT 'the company the quote was requested for, NULL for a customer alone; kept when the company is deleted',
+    `state` VARCHAR(16) NOT NULL COMMENT 'draft, requested, quoted, countered, accepted, rejected, expired or ordered',
+    `current_revision` INTEGER DEFAULT 1 NOT NULL COMMENT 'the number of the revision the quote stands at',
+    `currency_id` INTEGER NOT NULL,
+    `locale` VARCHAR(5) COMMENT 'the language of the buyer, frozen when the quote is sent',
+    `buyer_comment` TEXT COMMENT 'what the buyer wrote when they asked for the quote',
+    `needed_by` DATE COMMENT 'the day the buyer needs the goods by',
+    `valid_until` DATE COMMENT 'the last day the quote can be accepted',
+    `sent_at` DATETIME COMMENT 'when the quote was last sent to the buyer',
+    `reminded_at` DATETIME COMMENT 'when the shop last reminded the buyer of the quote',
+    `coupon_dropped` TINYINT DEFAULT 0 NOT NULL COMMENT 'the coupon of the cart the quote was requested from was dropped: 1 once the buyer was told',
+    `invoice_address_id` INTEGER,
+    `delivery_address_id` INTEGER,
+    `delivery_module_id` INTEGER COMMENT 'the carrier the shop picked with the postage it negotiated',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_ref` (`ref`),
+    INDEX `idx_quote_state` (`state`),
+    INDEX `idx_quote_customer_id` (`customer_id`),
+    INDEX `idx_quote_company_id` (`company_id`),
+    INDEX `idx_quote_valid_until` (`valid_until`),
+    INDEX `idx_quote_currency_id` (`currency_id`),
+    INDEX `idx_quote_invoice_address_id` (`invoice_address_id`),
+    INDEX `idx_quote_delivery_address_id` (`delivery_address_id`),
+    INDEX `idx_quote_delivery_module_id` (`delivery_module_id`),
+    CONSTRAINT `fk_quote_customer_id`
+        FOREIGN KEY (`customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_company_id`
+        FOREIGN KEY (`company_id`)
+        REFERENCES `company` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_quote_invoice_address_id`
+        FOREIGN KEY (`invoice_address_id`)
+        REFERENCES `address` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_delivery_address_id`
+        FOREIGN KEY (`delivery_address_id`)
+        REFERENCES `address` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_delivery_module_id`
+        FOREIGN KEY (`delivery_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- quote_revision
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `quote_revision`;
+
+CREATE TABLE `quote_revision`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_id` INTEGER NOT NULL,
+    `number` INTEGER NOT NULL COMMENT '1 is the request of the buyer, each sending of the shop adds one',
+    `author` VARCHAR(16) NOT NULL COMMENT 'customer or admin: who wrote the revision',
+    `admin_id` INTEGER COMMENT 'the administrator who wrote the revision, NULL when the buyer did or once the administrator is deleted',
+    `state` VARCHAR(16) NOT NULL COMMENT 'draft while it can be changed, sent once it is final',
+    `merchant_note` TEXT COMMENT 'what the shop wrote to the buyer with the revision',
+    `discount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'the discount on the whole revision, taxes included',
+    `postage` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'the postage of the revision, taxes excluded',
+    `total_untaxed` DECIMAL(16,6) COMMENT 'the total without taxes, frozen when the revision is sent',
+    `total_taxed` DECIMAL(16,6) COMMENT 'the total with taxes, frozen when the revision is sent',
+    `items_untaxed` DECIMAL(16,6) COMMENT 'the total of the lines without taxes, frozen when the revision is sent',
+    `items_tax` DECIMAL(16,6) COMMENT 'the taxes on the lines, frozen when the revision is sent',
+    `postage_tax` DECIMAL(16,6) COMMENT 'the taxes on the postage, frozen when the revision is sent',
+    `reverse_charge` TINYINT COMMENT '1 when the buyer owes the VAT himself (reverse charge), frozen when the revision is sent',
+    `valid_until` DATE COMMENT 'the last day the revision can be accepted: chosen by the shop on a draft, kept as it was when the revision is sent',
+    `delivery_module_id` INTEGER COMMENT 'the carrier the revision proposes with its postage',
+    `sent_at` DATETIME COMMENT 'when the revision was sent',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_revision_quote_id_number` (`quote_id`, `number`),
+    INDEX `idx_quote_revision_admin_id` (`admin_id`),
+    INDEX `idx_quote_revision_delivery_module_id` (`delivery_module_id`),
+    CONSTRAINT `fk_quote_revision_quote_id`
+        FOREIGN KEY (`quote_id`)
+        REFERENCES `quote` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_revision_admin_id`
+        FOREIGN KEY (`admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_revision_delivery_module_id`
+        FOREIGN KEY (`delivery_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- quote_revision_address
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `quote_revision_address`;
+
+CREATE TABLE `quote_revision_address`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_revision_id` INTEGER NOT NULL,
+    `kind` VARCHAR(16) NOT NULL COMMENT 'invoice or delivery',
+    `firstname` VARCHAR(255),
+    `lastname` VARCHAR(255),
+    `company` VARCHAR(255),
+    `address1` VARCHAR(255),
+    `address2` VARCHAR(255),
+    `address3` VARCHAR(255),
+    `zipcode` VARCHAR(10),
+    `city` VARCHAR(255),
+    `country_id` INTEGER COMMENT 'kept when the country is deleted: the title below stays',
+    `country_title` VARCHAR(255) COMMENT 'the name of the country in the language of the quote when the revision was sent',
+    `vat_number` VARCHAR(20) COMMENT 'the VAT number of the address when the revision was sent',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_revision_address_quote_revision_id_kind` (`quote_revision_id`, `kind`),
+    INDEX `idx_quote_revision_address_country_id` (`country_id`),
+    CONSTRAINT `fk_quote_revision_address_quote_revision_id`
+        FOREIGN KEY (`quote_revision_id`)
+        REFERENCES `quote_revision` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_revision_address_country_id`
+        FOREIGN KEY (`country_id`)
+        REFERENCES `country` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- quote_item
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `quote_item`;
+
+CREATE TABLE `quote_item`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_revision_id` INTEGER NOT NULL,
+    `position` INTEGER NOT NULL,
+    `product_id` INTEGER COMMENT 'kept when the product is deleted: the line stays readable through its labels',
+    `product_sale_elements_id` INTEGER,
+    `product_ref` VARCHAR(255) NOT NULL,
+    `product_sale_elements_ref` VARCHAR(255) NOT NULL,
+    `title` VARCHAR(255) NOT NULL,
+    `quantity` DOUBLE NOT NULL,
+    `catalog_price` DECIMAL(16,6) NOT NULL COMMENT 'the catalogue price of one unit without taxes when the line was written',
+    `price` DECIMAL(16,6) NOT NULL COMMENT 'the price of one unit without taxes the line proposes',
+    `tax_rule_id` INTEGER,
+    `tax_rule_title` VARCHAR(255),
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_quote_item_quote_revision_id` (`quote_revision_id`),
+    INDEX `idx_quote_item_product_id` (`product_id`),
+    INDEX `idx_quote_item_product_sale_elements_id` (`product_sale_elements_id`),
+    INDEX `idx_quote_item_tax_rule_id` (`tax_rule_id`),
+    CONSTRAINT `fk_quote_item_quote_revision_id`
+        FOREIGN KEY (`quote_revision_id`)
+        REFERENCES `quote_revision` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_item_product_id`
+        FOREIGN KEY (`product_id`)
+        REFERENCES `product` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_item_product_sale_elements_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_item_tax_rule_id`
+        FOREIGN KEY (`tax_rule_id`)
+        REFERENCES `tax_rule` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- quote_item_request
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `quote_item_request`;
+
+CREATE TABLE `quote_item_request`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_item_id` INTEGER NOT NULL,
+    `quantity` DOUBLE COMMENT 'the quantity the buyer asks for, NULL when they leave it as it is',
+    `price` DECIMAL(16,6) COMMENT 'the price of one unit without taxes the buyer asks for, NULL when they leave it as it is',
+    `created_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_item_request_quote_item_id` (`quote_item_id`),
+    CONSTRAINT `fk_quote_item_request_quote_item_id`
+        FOREIGN KEY (`quote_item_id`)
+        REFERENCES `quote_item` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- order_approval_request
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `order_approval_request`;
+
+CREATE TABLE `order_approval_request`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `company_id` INTEGER NOT NULL COMMENT 'the company the order is asked for',
+    `customer_id` INTEGER COMMENT 'the buyer who asked; NULL once that account is deleted',
+    `status` VARCHAR(16) DEFAULT 'pending' NOT NULL COMMENT 'pending, accepted, rejected, expired or cancelled; only a pending request changes',
+    `trigger_reasons` TEXT NOT NULL COMMENT 'JSON list of the rules that asked for the approval, each with its code, its message and its details',
+    `buyer_comment` TEXT COMMENT 'what the buyer wrote to the approvers',
+    `currency_id` INTEGER NOT NULL COMMENT 'the currency the cart was priced in, which the order is placed in',
+    `total_amount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'what the order costs, taxes, delivery and gift wrapping included and discount removed, in the currency of the request, as frozen',
+    `total_amount_default_currency` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'the same total in the default currency, at the rate of the moment it was frozen',
+    `postage` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `postage_tax` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `postage_tax_rule_title` VARCHAR(255),
+    `discount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `delivery_address` TEXT COMMENT 'JSON copy of the delivery address of the cart; emptied when the buyer is anonymized',
+    `invoice_address` TEXT COMMENT 'JSON copy of the invoice address of the cart; emptied when the buyer is anonymized',
+    `delivery_module_id` INTEGER,
+    `payment_module_id` INTEGER,
+    `customer_payment_method_id` INTEGER COMMENT 'the stored payment method the cart named, a plain column',
+    `gift_wrapping_id` INTEGER COMMENT 'the gift wrapping the cart named, a plain column',
+    `gift_message` TEXT,
+    `gift_wrapping` TEXT COMMENT 'JSON copy of the gift wrapping line as frozen: code, title, description, price without taxes, tax rule, taxes',
+    `delivery_date` DATE,
+    `delivery_slot_id` INTEGER COMMENT 'the delivery slot the cart named, a plain column',
+    `expires_at` DATETIME NOT NULL COMMENT 'a pending request is expired from this moment on, whether or not the expiry command ran',
+    `reminded_at` DATETIME COMMENT 'when the approvers were reminded, NULL while they were not',
+    `decided_at` DATETIME,
+    `decided_by_customer_id` INTEGER COMMENT 'the approver of the company who decided, NULL when an administrator did or once that account is deleted',
+    `decided_by_admin_id` INTEGER COMMENT 'the administrator who decided in place of an approver',
+    `decision_reason` TEXT COMMENT 'the reason of a refusal or of a closing, shown to the buyer',
+    `order_id` INTEGER COMMENT 'the order placed from the accepted request; one at most',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `order_approval_request_order_id_unique` (`order_id`),
+    INDEX `idx_order_approval_request_company_id_status` (`company_id`, `status`),
+    INDEX `idx_order_approval_request_status_expires_at` (`status`, `expires_at`),
+    INDEX `idx_order_approval_request_customer_id` (`customer_id`),
+    INDEX `idx_order_approval_request_currency_id` (`currency_id`),
+    INDEX `idx_order_approval_request_delivery_module_id` (`delivery_module_id`),
+    INDEX `idx_order_approval_request_payment_module_id` (`payment_module_id`),
+    INDEX `idx_order_approval_request_decided_by_customer_id` (`decided_by_customer_id`),
+    INDEX `idx_order_approval_request_decided_by_admin_id` (`decided_by_admin_id`),
+    CONSTRAINT `fk_order_approval_request_company_id`
+        FOREIGN KEY (`company_id`)
+        REFERENCES `company` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_customer_id`
+        FOREIGN KEY (`customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_order_approval_request_delivery_module_id`
+        FOREIGN KEY (`delivery_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_payment_module_id`
+        FOREIGN KEY (`payment_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_decided_by_customer_id`
+        FOREIGN KEY (`decided_by_customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_decided_by_admin_id`
+        FOREIGN KEY (`decided_by_admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_order_id`
+        FOREIGN KEY (`order_id`)
+        REFERENCES `order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+-- ---------------------------------------------------------------------
+-- order_approval_request_item
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `order_approval_request_item`;
+
+CREATE TABLE `order_approval_request_item`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `order_approval_request_id` INTEGER NOT NULL,
+    `product_id` INTEGER COMMENT 'NULL once the product is deleted',
+    `product_sale_elements_id` INTEGER COMMENT 'NULL once the sale element is deleted: the line can no longer be ordered',
+    `product_ref` VARCHAR(255),
+    `product_sale_elements_ref` VARCHAR(255),
+    `title` VARCHAR(255) NOT NULL COMMENT 'the title of the product in the language of the buyer when the cart was frozen',
+    `quantity` DOUBLE DEFAULT 1 NOT NULL,
+    `price` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'the unit price without taxes, as the cart line held it',
+    `promo_price` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'the unit promotional price without taxes, as the cart line held it',
+    `promo` TINYINT DEFAULT 0 NOT NULL,
+    `taxed_price` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'the unit price the buyer is charged, taxes included, as frozen',
+    `taxes` TEXT COMMENT 'JSON list of the taxes of one unit as frozen: title, description, amount, promo_amount',
+    `bundle_composition` TEXT,
+    `price_list_id` INTEGER COMMENT 'the price list the cart line was priced by, a plain column',
+    `subscription_plan_id` INTEGER COMMENT 'the subscription plan of the cart line, a plain column',
+    `position` INTEGER DEFAULT 0 NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_order_approval_request_item_request_id` (`order_approval_request_id`),
+    INDEX `idx_order_approval_request_item_product_id` (`product_id`),
+    INDEX `idx_order_approval_request_item_pse_id` (`product_sale_elements_id`),
+    CONSTRAINT `fk_order_approval_request_item_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_item_product_id`
+        FOREIGN KEY (`product_id`)
+        REFERENCES `product` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_item_pse_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+-- ---------------------------------------------------------------------
+-- order_approval_request_event
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `order_approval_request_event`;
+
+CREATE TABLE `order_approval_request_event`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `order_approval_request_id` INTEGER NOT NULL,
+    `action` VARCHAR(32) NOT NULL COMMENT 'what happened: created, commented, accepted, rejected, expired, cancelled, extended, reminded, resumed or ordered',
+    `actor_type` VARCHAR(16) NOT NULL COMMENT 'who did it: customer, admin or system',
+    `customer_id` INTEGER COMMENT 'the account that acted, NULL for an administrator, the system or once that account is deleted',
+    `admin_id` INTEGER COMMENT 'the administrator who acted',
+    `actor_name` VARCHAR(255) COMMENT 'the name of who acted, as it was then; emptied when that customer is anonymized',
+    `comment` TEXT,
+    `created_at` DATETIME NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_order_approval_request_event_request_id` (`order_approval_request_id`),
+    INDEX `idx_order_approval_request_event_customer_id` (`customer_id`),
+    INDEX `idx_order_approval_request_event_admin_id` (`admin_id`),
+    CONSTRAINT `fk_order_approval_request_event_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_event_customer_id`
+        FOREIGN KEY (`customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_event_admin_id`
+        FOREIGN KEY (`admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- order_approval_request_coupon
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `order_approval_request_coupon`;
+
+CREATE TABLE `order_approval_request_coupon`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `order_approval_request_id` INTEGER NOT NULL,
+    `coupon_id` INTEGER COMMENT 'the coupon whose discount was frozen; NULL once the coupon is deleted',
+    `code` VARCHAR(45) COMMENT 'the code of the coupon when the cart was frozen, empty for a promotion that applies on its own',
+    `amount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT 'what the coupon took off the cart when it was frozen, in the currency of the request',
+    PRIMARY KEY (`id`),
+    INDEX `idx_order_approval_request_coupon_request_id` (`order_approval_request_id`),
+    INDEX `idx_order_approval_request_coupon_coupon_id` (`coupon_id`),
+    CONSTRAINT `fk_order_approval_request_coupon_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_coupon_coupon_id`
+        FOREIGN KEY (`coupon_id`)
+        REFERENCES `coupon` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
 ) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
 
 -- ---------------------------------------------------------------------
@@ -1373,6 +1808,7 @@ CREATE TABLE `order`
     `placed_by_customer_id` INTEGER COMMENT 'the account that placed the order, NULL once that account is deleted; customer_id stays the owner of the order',
     `due_date` DATE COMMENT 'the day the invoice falls due, calculated from the invoice date and the trade terms of the customer when the order is invoiced; NULL until then, or when the customer has no terms',
     `outstanding` TINYINT DEFAULT 0 NOT NULL COMMENT '1 when the order counts in the outstanding of its customer (a payment on account), until it is settled, cancelled or refunded',
+    `quote_id` INTEGER COMMENT 'the quote the order was placed from, NULL for an ordinary order; a quote gives one order at most',
     `created_at` DATETIME,
     `updated_at` DATETIME,
     `version` INTEGER DEFAULT 0,
@@ -1381,6 +1817,7 @@ CREATE TABLE `order`
     PRIMARY KEY (`id`),
     UNIQUE INDEX `ref_UNIQUE` (`ref`),
     UNIQUE INDEX `invoice_ref_UNIQUE` (`invoice_ref`),
+    UNIQUE INDEX `uk_order_quote_id` (`quote_id`),
     INDEX `idx_order_currency_id` (`currency_id`),
     INDEX `idx_order_customer_id` (`customer_id`),
     INDEX `idx_order_invoice_date` (`invoice_date`),
@@ -1398,6 +1835,7 @@ CREATE TABLE `order`
     INDEX `fi_order_customer_group_id` (`customer_group_id`),
     INDEX `idx_order_customer_id_outstanding` (`customer_id`, `outstanding`),
     INDEX `idx_order_due_date` (`due_date`),
+    INDEX `idx_order_created_at` (`created_at`),
     CONSTRAINT `fk_order_currency_id`
         FOREIGN KEY (`currency_id`)
         REFERENCES `currency` (`id`)
@@ -1461,6 +1899,11 @@ CREATE TABLE `order`
     CONSTRAINT `fk_order_placed_by_customer_id`
         FOREIGN KEY (`placed_by_customer_id`)
         REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_quote_id`
+        FOREIGN KEY (`quote_id`)
+        REFERENCES `quote` (`id`)
         ON UPDATE RESTRICT
         ON DELETE SET NULL
 ) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
@@ -1565,6 +2008,7 @@ CREATE TABLE `order_product`
     `weight` VARCHAR(45),
     `ean_code` VARCHAR(255),
     `mpn` VARCHAR(255) COMMENT 'the manufacturer part number of the combination, copied when the order is placed so the documents keep the value sold',
+    `unit_cost` DECIMAL(16,6) COMMENT 'unit cost excluding taxes of the line in the default currency, frozen when the order is placed; NULL: unknown, never zero; set on product and bundle lines only',
     `unit_code` VARCHAR(16) COMMENT 'the unit of measure of the combination, copied when the order is placed so the documents keep the unit sold',
     `quantity_decimals` TINYINT DEFAULT 0 NOT NULL COMMENT 'the decimals the quantity of the combination carried when the order was placed',
     `tax_rule_title` VARCHAR(255),
@@ -1580,6 +2024,8 @@ CREATE TABLE `order_product`
     `updated_at` DATETIME,
     PRIMARY KEY (`id`),
     INDEX `idx_order_product_order_id` (`order_id`),
+    INDEX `idx_order_product_product_sale_elements_id` (`product_sale_elements_id`),
+    INDEX `idx_order_product_sale_elements_ref` (`product_sale_elements_ref`),
     CONSTRAINT `fk_order_product_order_id`
         FOREIGN KEY (`order_id`)
         REFERENCES `order` (`id`)
@@ -2757,6 +3203,10 @@ CREATE TABLE `cart`
     `delivery_date` DATE COMMENT 'the delivery day the buyer picked for the selected carrier, NULL while they picked none',
     `delivery_slot_id` INTEGER COMMENT 'the slot of that day the buyer picked, when the carrier offers slots',
     `sale_unit_id` INTEGER COMMENT 'the sale unit the cart was last priced and stocked for, NULL for a national cart',
+    `quote_id` INTEGER COMMENT 'the quote the cart carries the accepted revision of, NULL for an ordinary cart',
+    `quote_revision` INTEGER COMMENT 'the number of the accepted revision of the quote',
+    `set_aside_cart_id` INTEGER COMMENT 'the ordinary cart of the buyer, set aside while the cart of a quote takes its place',
+    `order_approval_request_id` INTEGER COMMENT 'the accepted approval request the cart was rebuilt from: its lines keep the frozen prices of the request; NULL for any other cart',
     `created_at` DATETIME,
     `updated_at` DATETIME,
     PRIMARY KEY (`id`),
@@ -2769,6 +3219,9 @@ CREATE TABLE `cart`
     INDEX `idx_cart_currency_id` (`currency_id`),
     INDEX `idx_cart_sale_unit_id` (`sale_unit_id`),
     INDEX `idx_cart_customer_payment_method_id` (`customer_payment_method_id`),
+    INDEX `idx_cart_quote_id` (`quote_id`),
+    INDEX `idx_cart_set_aside_cart_id` (`set_aside_cart_id`),
+    INDEX `idx_cart_order_approval_request_id` (`order_approval_request_id`),
     CONSTRAINT `fk_cart_customer_id`
         FOREIGN KEY (`customer_id`)
         REFERENCES `customer` (`id`)
@@ -2817,6 +3270,21 @@ CREATE TABLE `cart`
     CONSTRAINT `fk_cart_customer_payment_method_id`
         FOREIGN KEY (`customer_payment_method_id`)
         REFERENCES `customer_payment_method` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_cart_quote_id`
+        FOREIGN KEY (`quote_id`)
+        REFERENCES `quote` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_cart_set_aside_cart_id`
+        FOREIGN KEY (`set_aside_cart_id`)
+        REFERENCES `cart` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_cart_order_approval_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
         ON UPDATE RESTRICT
         ON DELETE SET NULL
 ) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
@@ -2902,6 +3370,7 @@ CREATE TABLE `cart_item`
     `reserved_since` DATETIME COMMENT 'the moment the line was first held since its last release; a hold is never pushed back past a bound from it',
     `price_list_id` INTEGER COMMENT 'the price list whose line priced this line; no foreign key, so that the trace outlives the list and the cart is priced again once the list is gone',
     `subscription_plan_id` INTEGER COMMENT 'the subscription plan the line is bought on; NULL: a one-off purchase',
+    `quote_item_id` INTEGER COMMENT 'the line of a quote the line carries the frozen price of; NULL for an ordinary line',
     `created_at` DATETIME,
     `updated_at` DATETIME,
     PRIMARY KEY (`id`),
@@ -2913,6 +3382,7 @@ CREATE TABLE `cart_item`
     INDEX `idx_cart_item_offered_by_coupon_id` (`offered_by_coupon_id`),
     INDEX `idx_cart_item_price_list_id` (`price_list_id`),
     INDEX `fk_cart_item_subscription_plan_id_idx` (`subscription_plan_id`),
+    INDEX `idx_cart_item_quote_item_id` (`quote_item_id`),
     CONSTRAINT `fk_cart_item_cart_id`
         FOREIGN KEY (`cart_id`)
         REFERENCES `cart` (`id`)
@@ -2931,6 +3401,11 @@ CREATE TABLE `cart_item`
     CONSTRAINT `fk_cart_item_subscription_plan_id`
         FOREIGN KEY (`subscription_plan_id`)
         REFERENCES `subscription_plan` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_cart_item_quote_item_id`
+        FOREIGN KEY (`quote_item_id`)
+        REFERENCES `quote_item` (`id`)
         ON UPDATE RESTRICT
         ON DELETE SET NULL
 ) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
@@ -5869,6 +6344,7 @@ CREATE TABLE `order_version`
     `placed_by_customer_id` INTEGER COMMENT 'the account that placed the order, NULL once that account is deleted; customer_id stays the owner of the order',
     `due_date` DATE COMMENT 'the day the invoice falls due, calculated from the invoice date and the trade terms of the customer when the order is invoiced; NULL until then, or when the customer has no terms',
     `outstanding` TINYINT DEFAULT 0 NOT NULL COMMENT '1 when the order counts in the outstanding of its customer (a payment on account), until it is settled, cancelled or refunded',
+    `quote_id` INTEGER COMMENT 'the quote the order was placed from, NULL for an ordinary order; a quote gives one order at most',
     `created_at` DATETIME,
     `updated_at` DATETIME,
     `version` INTEGER DEFAULT 0 NOT NULL,
@@ -6498,6 +6974,283 @@ CREATE TABLE `sale_unit_product_sale_elements`
     CONSTRAINT `fk_sale_unit_pse_product_sale_elements_id`
         FOREIGN KEY (`product_sale_elements_id`)
         REFERENCES `product_sale_elements` (`id`)
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier`;
+
+CREATE TABLE `supplier`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `name` VARCHAR(255) NOT NULL,
+    `active` TINYINT DEFAULT 1 NOT NULL COMMENT 'an inactive supplier (0) keeps its links and its orders but is offered nowhere',
+    `order_email` VARCHAR(255) COMMENT 'the address purchase orders are sent to',
+    `address1` VARCHAR(255),
+    `address2` VARCHAR(255),
+    `zipcode` VARCHAR(20),
+    `city` VARCHAR(255),
+    `country_id` INTEGER,
+    `phone` VARCHAR(20),
+    `currency_id` INTEGER NOT NULL COMMENT 'the currency the prices of the supplier are in, the default currency of the shop when created',
+    `lead_time_days` INTEGER COMMENT 'calendar days from sending an order to its delivery, closures not counted; NULL: unknown',
+    `minimum_order_amount` DECIMAL(16,6) COMMENT 'minimum amount of an order excluding taxes, in the currency of the supplier; NULL: none',
+    `free_shipping_amount` DECIMAL(16,6) COMMENT 'amount excluding taxes from which delivery is free, in the currency of the supplier; NULL: none',
+    `payment_terms` VARCHAR(255),
+    `note` TEXT COMMENT 'a note for the shop administrators, never sent to the supplier',
+    `sending_mode` VARCHAR(16) DEFAULT 'manual' NOT NULL COMMENT 'orders created at a sale: manual (left as drafts) or automatic (sent at once)',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_country_id` (`country_id`),
+    INDEX `idx_supplier_currency_id` (`currency_id`),
+    CONSTRAINT `fk_supplier_country_id`
+        FOREIGN KEY (`country_id`)
+        REFERENCES `country` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_supplier_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier_contact
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier_contact`;
+
+CREATE TABLE `supplier_contact`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_id` INTEGER NOT NULL,
+    `name` VARCHAR(255) NOT NULL,
+    `role` VARCHAR(255),
+    `email` VARCHAR(255),
+    `phone` VARCHAR(20),
+    `position` INTEGER DEFAULT 0 NOT NULL,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_contact_supplier_id` (`supplier_id`),
+    CONSTRAINT `fk_supplier_contact_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier_closure
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier_closure`;
+
+CREATE TABLE `supplier_closure`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_id` INTEGER NOT NULL,
+    `starts_on` DATE NOT NULL COMMENT 'first day of the closure',
+    `ends_on` DATE NOT NULL COMMENT 'last day of the closure, included',
+    `label` VARCHAR(255),
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_closure_supplier_id_ends_on` (`supplier_id`, `ends_on`),
+    CONSTRAINT `fk_supplier_closure_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- product_sale_elements_supplier
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `product_sale_elements_supplier`;
+
+CREATE TABLE `product_sale_elements_supplier`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `product_sale_elements_id` INTEGER NOT NULL,
+    `supplier_id` INTEGER NOT NULL,
+    `supplier_ref` VARCHAR(255) COMMENT 'the reference of the combination at the supplier',
+    `price` DECIMAL(16,6) COMMENT 'unit price excluding taxes, in the currency of the supplier; NULL: not entered',
+    `pack_quantity` DOUBLE COMMENT 'the supplier sells by this many units (6, 12); NULL: by the unit',
+    `minimum_quantity` DOUBLE COMMENT 'the smallest quantity the supplier takes; NULL: none',
+    `lead_time_days` INTEGER COMMENT 'own lead time in days, before the one of the supplier; NULL: the supplier one',
+    `is_main` TINYINT DEFAULT 0 NOT NULL COMMENT '1 for the main supplier of the combination, one at most, kept by the service',
+    `do_not_reorder` TINYINT DEFAULT 0 NOT NULL COMMENT '1: never ordered from this supplier any more',
+    `position` INTEGER DEFAULT 0 NOT NULL COMMENT 'order of the links, the next one replaces an unavailable main supplier',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_pse_supplier_pse_id_supplier_id` (`product_sale_elements_id`, `supplier_id`),
+    INDEX `idx_pse_supplier_supplier_id` (`supplier_id`),
+    CONSTRAINT `fk_pse_supplier_product_sale_elements_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_pse_supplier_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier_order
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier_order`;
+
+CREATE TABLE `supplier_order`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `ref` VARCHAR(45) NOT NULL,
+    `supplier_id` INTEGER NOT NULL,
+    `currency_id` INTEGER NOT NULL,
+    `state` VARCHAR(20) DEFAULT 'draft' NOT NULL COMMENT 'draft, sent, partially_received, received, closed or cancelled',
+    `order_id` INTEGER COMMENT 'the customer order the supplier order was created for (sale-triggered), NULL otherwise',
+    `sent_at` DATETIME,
+    `expected_on` DATE COMMENT 'the expected delivery of the order: the latest line date when sent, editable',
+    `acknowledged_on` DATE COMMENT 'date of the acknowledgement of the supplier',
+    `acknowledgement_ref` VARCHAR(255) COMMENT 'reference the supplier gave the order',
+    `message` TEXT COMMENT 'the message sent with the order',
+    `updates_restock_date` TINYINT DEFAULT 1 NOT NULL COMMENT '1: its expected dates update the restock date of preorder combinations',
+    `resend_needed` TINYINT DEFAULT 0 NOT NULL COMMENT '1: changed after it was sent, offer to send it again',
+    `alert` VARCHAR(32) COMMENT 'what the merchant must look at: send_failed, supplier_inactive, source_order_cancelled; NULL: nothing',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_supplier_order_ref` (`ref`),
+    INDEX `idx_supplier_order_order_id_supplier_id` (`order_id`, `supplier_id`),
+    INDEX `idx_supplier_order_supplier_id_state` (`supplier_id`, `state`),
+    INDEX `idx_supplier_order_state` (`state`),
+    INDEX `idx_supplier_order_currency_id` (`currency_id`),
+    CONSTRAINT `fk_supplier_order_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_supplier_order_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_supplier_order_order_id`
+        FOREIGN KEY (`order_id`)
+        REFERENCES `order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier_order_line
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier_order_line`;
+
+CREATE TABLE `supplier_order_line`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_order_id` INTEGER NOT NULL,
+    `product_sale_elements_id` INTEGER COMMENT 'NULL once the combination is deleted: the line keeps its ref and title',
+    `product_sale_elements_ref` VARCHAR(255) NOT NULL COMMENT 'ref of the combination, frozen when the line is added',
+    `supplier_ref` VARCHAR(255),
+    `title` VARCHAR(255) NOT NULL COMMENT 'title frozen when the line is added',
+    `unit_price` DECIMAL(16,6) COMMENT 'unit price excluding taxes in the currency of the order, frozen; NULL: unknown',
+    `quantity` DOUBLE NOT NULL,
+    `confirmed_quantity` DOUBLE COMMENT 'quantity the supplier confirmed; NULL: not confirmed',
+    `received_quantity` DOUBLE DEFAULT 0 NOT NULL,
+    `expected_on` DATE COMMENT 'expected delivery computed when the order is sent',
+    `confirmed_on` DATE COMMENT 'delivery date the supplier confirmed',
+    `position` INTEGER DEFAULT 0 NOT NULL,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_order_line_supplier_order_id` (`supplier_order_id`),
+    INDEX `idx_supplier_order_line_product_sale_elements_id` (`product_sale_elements_id`),
+    CONSTRAINT `fk_supplier_order_line_supplier_order_id`
+        FOREIGN KEY (`supplier_order_id`)
+        REFERENCES `supplier_order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_supplier_order_line_product_sale_elements_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier_order_reception
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier_order_reception`;
+
+CREATE TABLE `supplier_order_reception`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_order_id` INTEGER NOT NULL,
+    `admin_id` INTEGER COMMENT 'the admin who received; NULL from the command line or once the admin is gone',
+    `received_at` DATETIME NOT NULL,
+    `cancelled_at` DATETIME COMMENT 'when the reception was cancelled by an inverse write',
+    `cancelled_by_admin_id` INTEGER,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_order_reception_supplier_order_id` (`supplier_order_id`),
+    INDEX `idx_supplier_order_reception_admin_id` (`admin_id`),
+    INDEX `idx_supplier_order_reception_cancelled_by_admin_id` (`cancelled_by_admin_id`),
+    CONSTRAINT `fk_supplier_order_reception_supplier_order_id`
+        FOREIGN KEY (`supplier_order_id`)
+        REFERENCES `supplier_order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_supplier_order_reception_admin_id`
+        FOREIGN KEY (`admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_supplier_order_reception_cancelled_by_admin_id`
+        FOREIGN KEY (`cancelled_by_admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
+
+-- ---------------------------------------------------------------------
+-- supplier_order_reception_line
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `supplier_order_reception_line`;
+
+CREATE TABLE `supplier_order_reception_line`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_order_reception_id` INTEGER NOT NULL,
+    `supplier_order_line_id` INTEGER NOT NULL,
+    `quantity` DOUBLE NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_so_reception_line_reception_id` (`supplier_order_reception_id`),
+    INDEX `idx_so_reception_line_line_id` (`supplier_order_line_id`),
+    CONSTRAINT `fk_so_reception_line_reception_id`
+        FOREIGN KEY (`supplier_order_reception_id`)
+        REFERENCES `supplier_order_reception` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_so_reception_line_line_id`
+        FOREIGN KEY (`supplier_order_line_id`)
+        REFERENCES `supplier_order_line` (`id`)
+        ON UPDATE RESTRICT
         ON DELETE CASCADE
 ) ENGINE=InnoDB CHARACTER SET='utf8mb4' COLLATE='utf8mb4_general_ci' ROW_FORMAT=DYNAMIC;
 

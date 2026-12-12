@@ -57,9 +57,11 @@ use Thelia\Domain\Order\Service\TaxProvider;
 use Thelia\Domain\Order\Service\TranslationProvider;
 use Thelia\Domain\Order\Service\VirtualProductContext;
 use Thelia\Domain\Order\Service\VirtualProductHandler;
+use Thelia\Domain\OrderApproval\Service\OrderApprovalPlacement;
 use Thelia\Domain\Payment\Enum\OrderPaymentPartState;
 use Thelia\Domain\Payment\Exception\PaymentCompositionRefusedException;
 use Thelia\Domain\Payment\OrderPaymentComposer;
+use Thelia\Domain\Quote\Acceptance\QuotePlacement;
 use Thelia\Domain\SaleUnit\SaleUnitContext;
 use Thelia\Domain\SaleUnit\Stock\SaleUnitAvailableStock;
 use Thelia\Domain\SaleUnit\Stock\SaleUnitStockResolver;
@@ -118,6 +120,8 @@ readonly class OrderFacade
         private ?CompanyPlacementGuard $companyPlacement = null,
         private ?CompanyBillingAddressImposer $companyBillingAddress = null,
         private ?CreditPlacementGuard $creditPlacement = null,
+        private ?QuotePlacement $quotePlacement = null,
+        private ?OrderApprovalPlacement $approvalPlacement = null,
     ) {
         // A facade built without them sells as a shop that does not reserve its stock.
         $this->sellableStock = $sellableStock ?? new SellableStock(new NoReservedQuantity(), new SaleUnitAvailableStock($saleUnitContext, $saleUnitStockResolver));
@@ -191,10 +195,20 @@ readonly class OrderFacade
         // order, and judged against their credit under the lock of their account when they are at the keyboard.
         $creditHold = $this->creditPlacement?->prepare($customer, $sessionOrder->getPaymentModuleId(), $recordConsentAnswers);
 
+        // A cart rebuilt from an accepted approval request is ordered as it was approved: in the
+        // currency it was frozen in, with the taxes frozen for its lines. Read off the cart: any
+        // other cart costs nothing here.
+        $approved = $this->approvalPlacement?->prepare($cart);
+
+        if (null !== $approved) {
+            $currency = $approved->currency;
+        }
+
         $connection = $this->orderTransactionManager->begin();
 
         /** @var list<StockMovement> $stockMovements what the order took from the stock, for the event sent once it is committed */
         $stockMovements = [];
+        $quoteBeingOrdered = null;
 
         try {
             // First of all, before the transaction reads anything it does not lock: its view of the
@@ -210,6 +224,9 @@ readonly class OrderFacade
             }
 
             $this->refuseACartThatHasAlreadyBeenOrdered($cart, $connection, $stockRowsToLock);
+
+            // The quote the cart carries, locked and judged before anything else of this transaction reads.
+            $quoteBeingOrdered = $this->quotePlacement?->begin($cart, $connection);
 
             // What the other carts hold of those rows, read once, now that they are locked: the
             // guard of every take and the preorder of every line stand on it.
@@ -227,6 +244,14 @@ readonly class OrderFacade
             }
 
             $placedOrder = $this->orderFactory->createFromSessionOrder($sessionOrder, $currency, $lang, $cart, $customer);
+
+            // The postage the approver saw, whatever the carrier quotes for the cart now.
+            if (null !== $approved) {
+                $placedOrder
+                    ->setPostage($approved->postage)
+                    ->setPostageTax($approved->postageTax)
+                    ->setPostageTaxRuleTitle($approved->postageTaxRuleTitle);
+            }
 
             // Decided once, here, on the cart that is being turned into an order,
             // and never asked again afterwards: from now on the answer is the
@@ -256,7 +281,13 @@ readonly class OrderFacade
             }
 
             $placedOrder->setStatusId(OrderStatusQuery::getNotPaidStatus()?->getId());
-            $placedOrder->save($connection);
+
+            try {
+                $placedOrder->save($connection);
+            } catch (\Throwable $failure) {
+                // A second order for the quote, which the database refused: said as the quote says it.
+                throw $this->quotePlacement?->refusalOf($failure) ?? $failure;
+            }
 
             if ($vatExempted) {
                 $this->freezeExemptedVat($placedOrder, $cart, $taxCountry, $quotedPostageTax, $connection);
@@ -338,6 +369,9 @@ readonly class OrderFacade
                 $this->stockReservation?->releaseCart((int) $cart->getId(), $connection);
             }
 
+            // The costs frozen on the lines, read once for the whole order rather than once a line.
+            $knownCosts = $this->orderProductFactory->costsOf(self::costedSaleElementsOf($plannedLines));
+
             foreach ($plannedLines as [$cartItem, $product, $productSaleElements, $virtualContext, $components]) {
                 $productI18n = $this->translationProvider->getProductTranslation($lang->getLocale(), $product->getId());
 
@@ -348,7 +382,7 @@ readonly class OrderFacade
                 // lines worth zero: the totals are read back from those rows, so their
                 // absence is what keeps the amounts as invoiced once the buyer's number
                 // is revoked or the shop turns the setting off.
-                $taxDetails = $vatExempted ? [] : $this->taxProvider->computeTaxesForCartItem(
+                $taxDetails = $vatExempted ? [] : $approved?->taxesOf($cartItem) ?? $this->taxProvider->computeTaxesForCartItem(
                     $product,
                     $taxCountry,
                     (float) $cartItem->getPrice(),
@@ -375,6 +409,7 @@ readonly class OrderFacade
                         ...$lineArguments,
                         isPreorder: $movementOfLine[self::lineKey($cartItem)]->preorder ?? false,
                         restockDate: $movementOfLine[self::lineKey($cartItem)]?->restockDate,
+                        knownCosts: $knownCosts,
                     );
                 } else {
                     $packPreorder = PackPreorder::of(array_map(static fn (array $plannedComponent): ?StockMovement => $movementOfLine[$plannedComponent[2]] ?? null, $components));
@@ -382,6 +417,8 @@ readonly class OrderFacade
                         ...$lineArguments,
                         isPreorder: $packPreorder['isPreorder'],
                         restockDate: $packPreorder['restockDate'],
+                        componentQuantities: self::componentQuantitiesOf($components),
+                        knownCosts: $knownCosts,
                     );
                 }
 
@@ -407,20 +444,27 @@ readonly class OrderFacade
             // the service the shop is selling beside them. Nothing is written when the
             // buyer picked no wrapping, which is every order placed on a shop that offers
             // none — those orders are byte for byte the orders they were before.
-            $this->giftWrappingLineFactory->createFor(
-                $placedOrder,
-                $cart,
-                $taxCountry,
-                OrderAddressQuery::create()->findPk($placedOrder->getDeliveryOrderAddressId())?->getState(),
-                (string) $lang->getLocale(),
-                $connection,
-                $vatExempted,
-            );
+            // An approved cart is wrapped as it was frozen, or not at all when it was not.
+            if (null !== $approved) {
+                if (null !== $approved->giftWrapping) {
+                    $this->giftWrappingLineFactory->createFrozen($placedOrder, $approved->giftWrapping, $connection);
+                }
+            } else {
+                $this->giftWrappingLineFactory->createFor(
+                    $placedOrder,
+                    $cart,
+                    $taxCountry,
+                    OrderAddressQuery::create()->findPk($placedOrder->getDeliveryOrderAddressId())?->getState(),
+                    (string) $lang->getLocale(),
+                    $connection,
+                    $vatExempted,
+                );
+            }
 
             // The order is whole: judged on its own amount and on what the buyer ordered before it
             // over the period. A refusal rolls everything back, before the slot is taken.
             if (null !== $companyBuyer) {
-                $this->companyPlacement->verify($companyBuyer, $placedOrder, $connection);
+                $this->companyPlacement->verify($companyBuyer, $placedOrder, $connection, null !== $approved);
             }
 
             // The place in the delivery slot, taken by a conditional update like the stock
@@ -443,6 +487,11 @@ readonly class OrderFacade
                 $this->creditPlacement->verify($creditHold, $placedOrder, $connection);
             }
 
+            // The approved request is this order's, once: a second order of it is rolled back here.
+            if (null !== $approved) {
+                $this->approvalPlacement?->claim($approved, $placedOrder, $connection);
+            }
+
             // Allocate the ref from the gapless sequence as the very last
             // operation: the counter lock is only held for the commit window,
             // and any earlier failure rolls the increment back with the order.
@@ -450,6 +499,11 @@ readonly class OrderFacade
                 ->setRef($this->orderRefGenerator->generate($connection))
                 ->setDisableVersioning(true)
                 ->save($connection);
+
+            // With the order, in its transaction: a refusal anywhere above leaves the quote accepted.
+            if (null !== $quoteBeingOrdered) {
+                $this->quotePlacement->markOrdered($quoteBeingOrdered, $connection);
+            }
 
             $this->orderTransactionManager->commit($connection);
 
@@ -474,6 +528,10 @@ readonly class OrderFacade
         // Once the order is committed, never inside its transaction: a listener that reads
         // the stock, writes, or fails must meet the stock as the order left it.
         $this->announceStockChanges($dispatcher, $stockMovements);
+
+        if (null !== $quoteBeingOrdered) {
+            $this->quotePlacement->announce($quoteBeingOrdered, $dispatcher);
+        }
 
         return $placedOrder;
     }
@@ -531,6 +589,53 @@ readonly class OrderFacade
      * The key a line of the order, or one component of a pack line, is known by between the
      * moment its stock is taken and the moment it is written.
      */
+    /**
+     * The sale elements whose cost the lines of the order freeze: the product of a line, or the
+     * components of a pack.
+     *
+     * @param list<array{0: mixed, 1: mixed, 2: ProductSaleElements, 3: mixed, 4: list<array{0: BundleOrderComponent, 1: VirtualProductContext, 2: string}>|null}> $plannedLines
+     *
+     * @return list<int>
+     */
+    private static function costedSaleElementsOf(array $plannedLines): array
+    {
+        $ids = [];
+
+        foreach ($plannedLines as [, , $productSaleElements, , $components]) {
+            if (null === $components) {
+                $ids[] = (int) $productSaleElements->getId();
+
+                continue;
+            }
+
+            foreach ($components as [$component]) {
+                $ids[] = (int) $component->productSaleElements->getId();
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * The quantity of each component sale element in the whole line of a pack, for the cost
+     * frozen on that line: a sale element chosen twice in the pack is counted twice.
+     *
+     * @param list<array{0: BundleOrderComponent, 1: VirtualProductContext, 2: string}> $plannedComponents
+     *
+     * @return array<int, float>
+     */
+    private static function componentQuantitiesOf(array $plannedComponents): array
+    {
+        $quantities = [];
+
+        foreach ($plannedComponents as [$component]) {
+            $id = (int) $component->productSaleElements->getId();
+            $quantities[$id] = ($quantities[$id] ?? 0.0) + $component->quantity;
+        }
+
+        return $quantities;
+    }
+
     private static function lineKey(\Thelia\Model\CartItem $cartItem, ?int $componentIndex = null): string
     {
         return $cartItem->getId().(null === $componentIndex ? '' : ':'.$componentIndex);

@@ -15,6 +15,8 @@ declare(strict_types=1);
 namespace Thelia\Domain\Order\Service;
 
 use Propel\Runtime\Connection\ConnectionInterface;
+use Thelia\Domain\Pricing\CurrencyConverter;
+use Thelia\Domain\Purchasing\Cost\ReferenceCostProvider;
 use Thelia\Model\Attribute;
 use Thelia\Model\AttributeAv;
 use Thelia\Model\CartItem;
@@ -28,10 +30,18 @@ use Thelia\Model\TaxRuleI18n;
 
 readonly class OrderProductFactory
 {
-    public function __construct(private TranslationProvider $translationProvider)
-    {
+    private ReferenceCostProvider $costProvider;
+
+    public function __construct(
+        private TranslationProvider $translationProvider,
+        ?ReferenceCostProvider $costProvider = null,
+    ) {
+        $this->costProvider = $costProvider ?? new ReferenceCostProvider(new CurrencyConverter());
     }
 
+    /**
+     * @param array<int, string|null>|null $knownCosts the costs the caller read beforehand for the whole order (costsOf()); null reads the cost of this line
+     */
     public function createOrderProduct(
         ModelOrder $placedOrder,
         Product $product,
@@ -43,9 +53,11 @@ readonly class OrderProductFactory
         ConnectionInterface $connection,
         bool $isPreorder = false,
         ?string $restockDate = null,
+        ?array $knownCosts = null,
     ): OrderProduct {
         return $this->saveLineOf(
-            self::markedAsPreorder($this->lineOfCartItem($placedOrder, $product, $productSaleElements, $productI18n, $cartItem, $virtualContext, $taxRuleI18n), $isPreorder, $restockDate),
+            self::markedAsPreorder($this->lineOfCartItem($placedOrder, $product, $productSaleElements, $productI18n, $cartItem, $virtualContext, $taxRuleI18n), $isPreorder, $restockDate)
+                ->setUnitCost($this->costOf((int) $productSaleElements->getId(), $knownCosts)),
             $connection,
         );
     }
@@ -74,7 +86,8 @@ readonly class OrderProductFactory
                 ->setTaxRuleTitle($taxRuleI18n->getTitle())
                 ->setTaxRuleDescription($taxRuleI18n->getDescription())
                 ->setIsOffered($isOffered)
-                ->setCartItemId($cartItemId),
+                ->setCartItemId($cartItemId)
+                ->setUnitCost($this->costProvider->forSaleElement((int) $productSaleElements->getId())),
             $connection,
         );
     }
@@ -85,6 +98,13 @@ readonly class OrderProductFactory
      * bundle product. What differs is the type, and the weight: the pack weighs what its
      * own sale element says when that is above zero, and nothing otherwise, its components
      * carrying their own weight (see createBundleComponentLine()).
+     *
+     * The cost of one pack is frozen on this line: the costs of the components it holds, each
+     * times its quantity in the whole line, divided by the quantity of packs. A component without
+     * cost leaves it unknown; the component lines never carry a cost, or it would count twice.
+     *
+     * @param array<int, float>            $componentQuantities the quantity of each component sale element in the whole line
+     * @param array<int, string|null>|null $knownCosts          the costs the caller read beforehand for the whole order
      */
     public function createBundleLine(
         ModelOrder $placedOrder,
@@ -97,12 +117,15 @@ readonly class OrderProductFactory
         ConnectionInterface $connection,
         bool $isPreorder = false,
         ?string $restockDate = null,
+        array $componentQuantities = [],
+        ?array $knownCosts = null,
     ): OrderProduct {
         return $this->saveLineOf(
             self::markedAsPreorder(
                 $this->lineOfCartItem($placedOrder, $product, $productSaleElements, $productI18n, $cartItem, $virtualContext, $taxRuleI18n)
                     ->setLineType(OrderProduct::LINE_TYPE_BUNDLE)
-                    ->setWeight(self::bundleWeightOf($productSaleElements)),
+                    ->setWeight(self::bundleWeightOf($productSaleElements))
+                    ->setUnitCost($this->packUnitCost($componentQuantities, (float) $cartItem->getQuantity(), $knownCosts)),
                 $isPreorder,
                 $restockDate,
             ),
@@ -244,6 +267,52 @@ readonly class OrderProductFactory
         }
 
         return $orderProduct;
+    }
+
+    /**
+     * The reference costs of the sale elements of a whole order, read at once: given to the
+     * line creators as `knownCosts`, they spare a read per line.
+     *
+     * @param list<int> $saleElementsIds
+     *
+     * @return array<int, string|null>
+     */
+    public function costsOf(array $saleElementsIds): array
+    {
+        return $this->costProvider->forSaleElements($saleElementsIds);
+    }
+
+    /**
+     * @param array<int, string|null>|null $knownCosts
+     */
+    private function costOf(int $saleElementsId, ?array $knownCosts): ?string
+    {
+        if (null !== $knownCosts && \array_key_exists($saleElementsId, $knownCosts)) {
+            return $knownCosts[$saleElementsId];
+        }
+
+        return $this->costProvider->forSaleElement($saleElementsId);
+    }
+
+    /**
+     * @param array<int, float>            $componentQuantities
+     * @param array<int, string|null>|null $knownCosts
+     */
+    private function packUnitCost(array $componentQuantities, float $packQuantity, ?array $knownCosts): ?string
+    {
+        if ($packQuantity <= 0) {
+            return null;
+        }
+
+        $lineCost = null !== $knownCosts && [] === array_diff_key($componentQuantities, $knownCosts)
+            ? ReferenceCostProvider::sumOf($componentQuantities, $knownCosts)
+            : $this->costProvider->forComposition($componentQuantities);
+
+        if (null === $lineCost) {
+            return null;
+        }
+
+        return number_format(round((float) $lineCost / $packQuantity, 6), 6, '.', '');
     }
 
     private function saveLineOf(OrderProduct $orderProduct, ConnectionInterface $connection): OrderProduct

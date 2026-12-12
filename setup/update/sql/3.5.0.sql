@@ -51,6 +51,7 @@ SET @statement := IF(@create_table, 'CREATE TABLE `company`
     `notification_email` VARCHAR(255) COMMENT \'receives a copy of every e-mail about an order of the company\',
     `internal_note` TEXT COMMENT \'a note for the shop administrators, never shown to the company\',
     `billing_address_id` INTEGER COMMENT \'the address invoices of the company are made out to, NULL when none is chosen\',
+    `approval_threshold` DECIMAL(16,6) COMMENT \'an order of a buyer of the company above this amount, taxes and delivery included, in the default currency, waits for an approver; NULL for no threshold\',
     `created_at` TIMESTAMP NULL,
     `updated_at` TIMESTAMP NULL,
     PRIMARY KEY (`id`),
@@ -114,6 +115,7 @@ SET @statement := IF(@create_table, 'CREATE TABLE `company_customer`
     `order_limit` DECIMAL(16,6) COMMENT \'the most the buyer may spend on one order, taxes and delivery included, in the default currency; NULL for no limit\',
     `period_limit` DECIMAL(16,6) COMMENT \'the most the buyer may spend over one period, taxes and delivery included, in the default currency; NULL for no limit\',
     `period` VARCHAR(10) COMMENT \'the period period_limit counts over: week, month or year\',
+    `approval_always` TINYINT DEFAULT 0 NOT NULL COMMENT \'1 when every order of the buyer waits for an approver of the company\',
     `created_at` TIMESTAMP NULL,
     `updated_at` TIMESTAMP NULL,
     PRIMARY KEY (`id`),
@@ -266,11 +268,11 @@ DEALLOCATE PREPARE add_foreign_key_statement;
 -- only when no such row exists, so a role an administrator already created or
 -- edited keeps its permissions. Their titles are read back by code.
 INSERT INTO `company_role` (`code`, `company_id`, `permissions`, `created_at`, `updated_at`)
-SELECT 'company_admin', NULL, '["order.place","order.view_own","order.view_company","address.manage_shared","buyer.manage","company.edit"]', NOW(), NOW() FROM DUAL
+SELECT 'company_admin', NULL, '["order.place","order.view_own","order.view_company","address.manage_shared","buyer.manage","company.edit","quote.request"]', NOW(), NOW() FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM `company_role` WHERE `code` = 'company_admin' AND `company_id` IS NULL);
 
 INSERT INTO `company_role` (`code`, `company_id`, `permissions`, `created_at`, `updated_at`)
-SELECT 'buyer', NULL, '["order.place","order.view_own"]', NOW(), NOW() FROM DUAL
+SELECT 'buyer', NULL, '["order.place","order.view_own","quote.request"]', NOW(), NOW() FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM `company_role` WHERE `code` = 'buyer' AND `company_id` IS NULL);
 
 INSERT INTO `company_role` (`code`, `company_id`, `permissions`, `created_at`, `updated_at`)
@@ -839,5 +841,1449 @@ SELECT `profile_resource`.`profile_id`, @search_log_resource_id, 8, NOW(), NOW()
 FROM `profile_resource`
 INNER JOIN `resource` ON `resource`.`id` = `profile_resource`.`resource_id`
 WHERE `resource`.`code` = 'admin.product' AND (`profile_resource`.`access` & 8) = 8;
+
+-- ---------------------------------------------------------------------
+-- Negotiated quotes
+--
+-- A buyer asks for a quote on a cart; the shop answers with revisions, line by
+-- line, and the buyer accepts one, counters it or turns it down (`quote`,
+-- `quote_revision`, `quote_item`, `quote_item_request`). An accepted quote is
+-- paid through a cart that carries it (`cart.quote_id`, `cart_item.quote_item_id`,
+-- `cart.set_aside_cart_id` for the ordinary cart set aside meanwhile) and gives at
+-- most one order (`order.quote_id`, unique). A shop that never gets a quote is
+-- untouched: every new column is nullable and no row is rewritten. The quote
+-- mode starts disabled.
+--
+-- Replayable: each table is created through PREPARE/EXECUTE only when it is
+-- missing, each column, index and foreign key is added only when missing, and
+-- each setting, message and resource is inserted only when its name is unknown.
+-- ---------------------------------------------------------------------
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote');
+SET @statement := IF(@create_table, 'CREATE TABLE `quote`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `ref` VARCHAR(45) NOT NULL COMMENT \'the reference shown to the buyer and the shop, allocated when the quote is created\',
+    `customer_id` INTEGER NOT NULL COMMENT \'the account the quote was requested by, or created for\',
+    `company_id` INTEGER COMMENT \'the company the quote was requested for, NULL for a customer alone; kept when the company is deleted\',
+    `state` VARCHAR(16) NOT NULL COMMENT \'draft, requested, quoted, countered, accepted, rejected, expired or ordered\',
+    `current_revision` INTEGER DEFAULT 1 NOT NULL COMMENT \'the number of the revision the quote stands at\',
+    `currency_id` INTEGER NOT NULL,
+    `locale` VARCHAR(5) COMMENT \'the language of the buyer, frozen when the quote is sent\',
+    `buyer_comment` TEXT COMMENT \'what the buyer wrote when they asked for the quote\',
+    `needed_by` DATE COMMENT \'the day the buyer needs the goods by\',
+    `valid_until` DATE COMMENT \'the last day the quote can be accepted\',
+    `sent_at` DATETIME COMMENT \'when the quote was last sent to the buyer\',
+    `reminded_at` DATETIME COMMENT \'when the shop last reminded the buyer of the quote\',
+    `coupon_dropped` TINYINT DEFAULT 0 NOT NULL COMMENT \'the coupon of the cart the quote was requested from was dropped: 1 once the buyer was told\',
+    `invoice_address_id` INTEGER,
+    `delivery_address_id` INTEGER,
+    `delivery_module_id` INTEGER COMMENT \'the carrier the shop picked with the postage it negotiated\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_ref` (`ref`),
+    INDEX `idx_quote_state` (`state`),
+    INDEX `idx_quote_customer_id` (`customer_id`),
+    INDEX `idx_quote_company_id` (`company_id`),
+    INDEX `idx_quote_valid_until` (`valid_until`),
+    INDEX `idx_quote_currency_id` (`currency_id`),
+    INDEX `idx_quote_invoice_address_id` (`invoice_address_id`),
+    INDEX `idx_quote_delivery_address_id` (`delivery_address_id`),
+    INDEX `idx_quote_delivery_module_id` (`delivery_module_id`),
+    CONSTRAINT `fk_quote_customer_id`
+        FOREIGN KEY (`customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_company_id`
+        FOREIGN KEY (`company_id`)
+        REFERENCES `company` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_quote_invoice_address_id`
+        FOREIGN KEY (`invoice_address_id`)
+        REFERENCES `address` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_delivery_address_id`
+        FOREIGN KEY (`delivery_address_id`)
+        REFERENCES `address` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_delivery_module_id`
+        FOREIGN KEY (`delivery_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision');
+SET @statement := IF(@create_table, 'CREATE TABLE `quote_revision`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_id` INTEGER NOT NULL,
+    `number` INTEGER NOT NULL COMMENT \'1 is the request of the buyer, each sending of the shop adds one\',
+    `author` VARCHAR(16) NOT NULL COMMENT \'customer or admin: who wrote the revision\',
+    `admin_id` INTEGER COMMENT \'the administrator who wrote the revision, NULL when the buyer did or once the administrator is deleted\',
+    `state` VARCHAR(16) NOT NULL COMMENT \'draft while it can be changed, sent once it is final\',
+    `merchant_note` TEXT COMMENT \'what the shop wrote to the buyer with the revision\',
+    `discount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'the discount on the whole revision, taxes included\',
+    `postage` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'the postage of the revision, taxes excluded\',
+    `total_untaxed` DECIMAL(16,6) COMMENT \'the total without taxes, frozen when the revision is sent\',
+    `total_taxed` DECIMAL(16,6) COMMENT \'the total with taxes, frozen when the revision is sent\',
+    `items_untaxed` DECIMAL(16,6) COMMENT \'the total of the lines without taxes, frozen when the revision is sent\',
+    `items_tax` DECIMAL(16,6) COMMENT \'the taxes on the lines, frozen when the revision is sent\',
+    `postage_tax` DECIMAL(16,6) COMMENT \'the taxes on the postage, frozen when the revision is sent\',
+    `reverse_charge` TINYINT COMMENT \'1 when the buyer owes the VAT himself (reverse charge), frozen when the revision is sent\',
+    `valid_until` DATE COMMENT \'the last day the revision can be accepted: chosen by the shop on a draft, kept as it was when the revision is sent\',
+    `delivery_module_id` INTEGER COMMENT \'the carrier the revision proposes with its postage\',
+    `sent_at` DATETIME COMMENT \'when the revision was sent\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_revision_quote_id_number` (`quote_id`, `number`),
+    INDEX `idx_quote_revision_admin_id` (`admin_id`),
+    INDEX `idx_quote_revision_delivery_module_id` (`delivery_module_id`),
+    CONSTRAINT `fk_quote_revision_quote_id`
+        FOREIGN KEY (`quote_id`)
+        REFERENCES `quote` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_revision_admin_id`
+        FOREIGN KEY (`admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_revision_delivery_module_id`
+        FOREIGN KEY (`delivery_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+-- A revision table written by an earlier form of this script: the columns that freeze a revision
+-- and the validity and carrier of a draft are added in the same order.
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `COLUMN_NAME` = 'items_untaxed');
+SET @statement := IF(@add_column, 'ALTER TABLE `quote_revision` ADD COLUMN `items_untaxed` DECIMAL(16,6) COMMENT ''the total of the lines without taxes, frozen when the revision is sent'' AFTER `total_taxed`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `COLUMN_NAME` = 'items_tax');
+SET @statement := IF(@add_column, 'ALTER TABLE `quote_revision` ADD COLUMN `items_tax` DECIMAL(16,6) COMMENT ''the taxes on the lines, frozen when the revision is sent'' AFTER `items_untaxed`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `COLUMN_NAME` = 'postage_tax');
+SET @statement := IF(@add_column, 'ALTER TABLE `quote_revision` ADD COLUMN `postage_tax` DECIMAL(16,6) COMMENT ''the taxes on the postage, frozen when the revision is sent'' AFTER `items_tax`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `COLUMN_NAME` = 'reverse_charge');
+SET @statement := IF(@add_column, 'ALTER TABLE `quote_revision` ADD COLUMN `reverse_charge` TINYINT COMMENT ''1 when the buyer owes the VAT himself (reverse charge), frozen when the revision is sent'' AFTER `postage_tax`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `COLUMN_NAME` = 'valid_until');
+SET @statement := IF(@add_column, 'ALTER TABLE `quote_revision` ADD COLUMN `valid_until` DATE COMMENT ''the last day the revision can be accepted: chosen by the shop on a draft, kept as it was when the revision is sent'' AFTER `reverse_charge`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `COLUMN_NAME` = 'delivery_module_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `quote_revision` ADD COLUMN `delivery_module_id` INTEGER COMMENT ''the carrier the revision proposes with its postage'' AFTER `valid_until`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `INDEX_NAME` = 'idx_quote_revision_delivery_module_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `quote_revision` ADD INDEX `idx_quote_revision_delivery_module_id` (`delivery_module_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_foreign_key := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLE_CONSTRAINTS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision' AND `CONSTRAINT_NAME` = 'fk_quote_revision_delivery_module_id');
+SET @statement := IF(@add_foreign_key, 'ALTER TABLE `quote_revision` ADD CONSTRAINT `fk_quote_revision_delivery_module_id` FOREIGN KEY (`delivery_module_id`) REFERENCES `module` (`id`) ON UPDATE RESTRICT ON DELETE SET NULL', 'DO 0');
+PREPARE add_foreign_key_statement FROM @statement;
+EXECUTE add_foreign_key_statement;
+DEALLOCATE PREPARE add_foreign_key_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_revision_address');
+SET @statement := IF(@create_table, 'CREATE TABLE `quote_revision_address`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_revision_id` INTEGER NOT NULL,
+    `kind` VARCHAR(16) NOT NULL COMMENT \'invoice or delivery\',
+    `firstname` VARCHAR(255),
+    `lastname` VARCHAR(255),
+    `company` VARCHAR(255),
+    `address1` VARCHAR(255),
+    `address2` VARCHAR(255),
+    `address3` VARCHAR(255),
+    `zipcode` VARCHAR(10),
+    `city` VARCHAR(255),
+    `country_id` INTEGER COMMENT \'kept when the country is deleted: the title below stays\',
+    `country_title` VARCHAR(255) COMMENT \'the name of the country in the language of the quote when the revision was sent\',
+    `vat_number` VARCHAR(20) COMMENT \'the VAT number of the address when the revision was sent\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_revision_address_quote_revision_id_kind` (`quote_revision_id`, `kind`),
+    INDEX `idx_quote_revision_address_country_id` (`country_id`),
+    CONSTRAINT `fk_quote_revision_address_quote_revision_id`
+        FOREIGN KEY (`quote_revision_id`)
+        REFERENCES `quote_revision` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_revision_address_country_id`
+        FOREIGN KEY (`country_id`)
+        REFERENCES `country` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_item');
+SET @statement := IF(@create_table, 'CREATE TABLE `quote_item`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_revision_id` INTEGER NOT NULL,
+    `position` INTEGER NOT NULL,
+    `product_id` INTEGER COMMENT \'kept when the product is deleted: the line stays readable through its labels\',
+    `product_sale_elements_id` INTEGER,
+    `product_ref` VARCHAR(255) NOT NULL,
+    `product_sale_elements_ref` VARCHAR(255) NOT NULL,
+    `title` VARCHAR(255) NOT NULL,
+    `quantity` DOUBLE NOT NULL,
+    `catalog_price` DECIMAL(16,6) NOT NULL COMMENT \'the catalogue price of one unit without taxes when the line was written\',
+    `price` DECIMAL(16,6) NOT NULL COMMENT \'the price of one unit without taxes the line proposes\',
+    `tax_rule_id` INTEGER,
+    `tax_rule_title` VARCHAR(255),
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_quote_item_quote_revision_id` (`quote_revision_id`),
+    INDEX `idx_quote_item_product_id` (`product_id`),
+    INDEX `idx_quote_item_product_sale_elements_id` (`product_sale_elements_id`),
+    INDEX `idx_quote_item_tax_rule_id` (`tax_rule_id`),
+    CONSTRAINT `fk_quote_item_quote_revision_id`
+        FOREIGN KEY (`quote_revision_id`)
+        REFERENCES `quote_revision` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_quote_item_product_id`
+        FOREIGN KEY (`product_id`)
+        REFERENCES `product` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_item_product_sale_elements_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_quote_item_tax_rule_id`
+        FOREIGN KEY (`tax_rule_id`)
+        REFERENCES `tax_rule` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'quote_item_request');
+SET @statement := IF(@create_table, 'CREATE TABLE `quote_item_request`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `quote_item_id` INTEGER NOT NULL,
+    `quantity` DOUBLE COMMENT \'the quantity the buyer asks for, NULL when they leave it as it is\',
+    `price` DECIMAL(16,6) COMMENT \'the price of one unit without taxes the buyer asks for, NULL when they leave it as it is\',
+    `created_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_quote_item_request_quote_item_id` (`quote_item_id`),
+    CONSTRAINT `fk_quote_item_request_quote_item_id`
+        FOREIGN KEY (`quote_item_id`)
+        REFERENCES `quote_item` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `COLUMN_NAME` = 'quote_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `cart` ADD COLUMN `quote_id` INTEGER COMMENT ''the quote the cart carries the accepted revision of, NULL for an ordinary cart'' AFTER `sale_unit_id`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `COLUMN_NAME` = 'quote_revision');
+SET @statement := IF(@add_column, 'ALTER TABLE `cart` ADD COLUMN `quote_revision` INTEGER COMMENT ''the number of the accepted revision of the quote'' AFTER `quote_id`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `COLUMN_NAME` = 'set_aside_cart_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `cart` ADD COLUMN `set_aside_cart_id` INTEGER COMMENT ''the ordinary cart of the buyer, set aside while the cart of a quote takes its place'' AFTER `quote_revision`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `INDEX_NAME` = 'idx_cart_quote_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `cart` ADD INDEX `idx_cart_quote_id` (`quote_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `INDEX_NAME` = 'idx_cart_set_aside_cart_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `cart` ADD INDEX `idx_cart_set_aside_cart_id` (`set_aside_cart_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_foreign_key := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLE_CONSTRAINTS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `CONSTRAINT_NAME` = 'fk_cart_quote_id');
+SET @statement := IF(@add_foreign_key, 'ALTER TABLE `cart` ADD CONSTRAINT `fk_cart_quote_id` FOREIGN KEY (`quote_id`) REFERENCES `quote` (`id`) ON UPDATE RESTRICT ON DELETE SET NULL', 'DO 0');
+PREPARE add_foreign_key_statement FROM @statement;
+EXECUTE add_foreign_key_statement;
+DEALLOCATE PREPARE add_foreign_key_statement;
+
+SET @add_foreign_key := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLE_CONSTRAINTS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `CONSTRAINT_NAME` = 'fk_cart_set_aside_cart_id');
+SET @statement := IF(@add_foreign_key, 'ALTER TABLE `cart` ADD CONSTRAINT `fk_cart_set_aside_cart_id` FOREIGN KEY (`set_aside_cart_id`) REFERENCES `cart` (`id`) ON UPDATE RESTRICT ON DELETE SET NULL', 'DO 0');
+PREPARE add_foreign_key_statement FROM @statement;
+EXECUTE add_foreign_key_statement;
+DEALLOCATE PREPARE add_foreign_key_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart_item' AND `COLUMN_NAME` = 'quote_item_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `cart_item` ADD COLUMN `quote_item_id` INTEGER COMMENT ''the line of a quote the line carries the frozen price of; NULL for an ordinary line'' AFTER `subscription_plan_id`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart_item' AND `INDEX_NAME` = 'idx_cart_item_quote_item_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `cart_item` ADD INDEX `idx_cart_item_quote_item_id` (`quote_item_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_foreign_key := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLE_CONSTRAINTS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart_item' AND `CONSTRAINT_NAME` = 'fk_cart_item_quote_item_id');
+SET @statement := IF(@add_foreign_key, 'ALTER TABLE `cart_item` ADD CONSTRAINT `fk_cart_item_quote_item_id` FOREIGN KEY (`quote_item_id`) REFERENCES `quote_item` (`id`) ON UPDATE RESTRICT ON DELETE SET NULL', 'DO 0');
+PREPARE add_foreign_key_statement FROM @statement;
+EXECUTE add_foreign_key_statement;
+DEALLOCATE PREPARE add_foreign_key_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order' AND `COLUMN_NAME` = 'quote_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `order` ADD COLUMN `quote_id` INTEGER COMMENT ''the quote the order was placed from, NULL for an ordinary order; a quote gives one order at most'' AFTER `outstanding`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_version' AND `COLUMN_NAME` = 'quote_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `order_version` ADD COLUMN `quote_id` INTEGER COMMENT ''the quote the order was placed from, NULL for an ordinary order; a quote gives one order at most'' AFTER `outstanding`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order' AND `INDEX_NAME` = 'uk_order_quote_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `order` ADD UNIQUE INDEX `uk_order_quote_id` (`quote_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_foreign_key := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLE_CONSTRAINTS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order' AND `CONSTRAINT_NAME` = 'fk_order_quote_id');
+SET @statement := IF(@add_foreign_key, 'ALTER TABLE `order` ADD CONSTRAINT `fk_order_quote_id` FOREIGN KEY (`quote_id`) REFERENCES `quote` (`id`) ON UPDATE RESTRICT ON DELETE SET NULL', 'DO 0');
+PREPARE add_foreign_key_statement FROM @statement;
+EXECUTE add_foreign_key_statement;
+DEALLOCATE PREPARE add_foreign_key_statement;
+
+-- Settings. INSERT IGNORE leaves a value a shop already wrote.
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('quote_mode', 'disabled', 0, 0, NOW(), NOW()),
+    ('quote_validity_days', '30', 0, 0, NOW(), NOW()),
+    ('quote_ref_format', 'QUO%08d', 0, 0, NOW(), NOW());
+
+SET @quote_mode_config_id := (SELECT `id` FROM `config` WHERE `name` = 'quote_mode');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@quote_mode_config_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@quote_mode_config_id, 'de_DE', 'Wie Käufer Angebote anfragen: disabled (keine Angebote), alongside (ein Angebot oder eine sofortige Bestellung) oder only (Bestellung nur über ein Angebot)', NULL, NULL, NULL),
+    (@quote_mode_config_id, 'en_US', 'How buyers ask for quotes: disabled (no quote), alongside (a quote or an immediate order) or only (an order only through a quote)', NULL, NULL, NULL),
+    (@quote_mode_config_id, 'es_ES', 'Cómo piden presupuesto los compradores: disabled (sin presupuesto), alongside (un presupuesto o un pedido inmediato) o only (pedido solo mediante un presupuesto)', NULL, NULL, NULL),
+    (@quote_mode_config_id, 'fr_FR', 'Comment les acheteurs demandent un devis : disabled (aucun devis), alongside (un devis ou une commande immédiate) ou only (commande uniquement par un devis)', NULL, NULL, NULL),
+    (@quote_mode_config_id, 'it_IT', 'Come gli acquirenti richiedono un preventivo: disabled (nessun preventivo), alongside (un preventivo o un ordine immediato) o only (ordine solo tramite un preventivo)', NULL, NULL, NULL),
+    (@quote_mode_config_id, 'nl_NL', 'Hoe kopers een offerte aanvragen: disabled (geen offertes), alongside (een offerte of een directe bestelling) of only (bestellen alleen via een offerte)', NULL, NULL, NULL),
+    (@quote_mode_config_id, 'ru_RU', 'Как покупатели запрашивают коммерческое предложение: disabled (без предложений), alongside (предложение или немедленный заказ) или only (заказ только через предложение)', NULL, NULL, NULL);
+
+SET @quote_validity_days_config_id := (SELECT `id` FROM `config` WHERE `name` = 'quote_validity_days');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@quote_validity_days_config_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'de_DE', 'Tage, die ein Angebot nach dem Versand gültig bleibt (30, wenn ungültig)', NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'en_US', 'Days a quote stays valid after it is sent (30 when invalid)', NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'es_ES', 'Días de validez de un presupuesto tras su envío (30 si no es válido)', NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'fr_FR', 'Jours de validité d''un devis après son envoi (30 si invalide)', NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'it_IT', 'Giorni di validità di un preventivo dopo l''invio (30 se non valido)', NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'nl_NL', 'Dagen dat een offerte geldig blijft na verzending (30 indien ongeldig)', NULL, NULL, NULL),
+    (@quote_validity_days_config_id, 'ru_RU', 'Срок действия коммерческого предложения после отправки в днях (30, если значение недопустимо)', NULL, NULL, NULL);
+
+SET @quote_ref_format_config_id := (SELECT `id` FROM `config` WHERE `name` = 'quote_ref_format');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@quote_ref_format_config_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'de_DE', 'Format der Referenz eines Angebots, ein printf-Muster für die Folgenummer (QUO%08d, wenn ungültig)', NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'en_US', 'Format of the reference of a quote, a printf pattern for its sequence number (QUO%08d when invalid)', NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'es_ES', 'Formato de la referencia de un presupuesto, un patrón printf para su número de secuencia (QUO%08d si no es válido)', NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'fr_FR', 'Format de la référence d''un devis, un motif printf pour son numéro de séquence (QUO%08d si invalide)', NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'it_IT', 'Formato del riferimento di un preventivo, un modello printf per il suo numero di sequenza (QUO%08d se non valido)', NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'nl_NL', 'Formaat van de referentie van een offerte, een printf-patroon voor het volgnummer (QUO%08d indien ongeldig)', NULL, NULL, NULL),
+    (@quote_ref_format_config_id, 'ru_RU', 'Формат номера коммерческого предложения, шаблон printf для порядкового номера (QUO%08d, если значение недопустимо)', NULL, NULL, NULL);
+
+-- The back office needs the resource to exist before a profile can be granted it.
+INSERT IGNORE INTO `resource` (`code`, `created_at`, `updated_at`) VALUES
+    ('admin.quote', NOW(), NOW());
+
+SET @quote_resource_id := (SELECT `id` FROM `resource` WHERE `code` = 'admin.quote');
+
+INSERT IGNORE INTO `resource_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@quote_resource_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@quote_resource_id, 'de_DE', 'Angebote', NULL, NULL, NULL),
+    (@quote_resource_id, 'en_US', 'Quotes', NULL, NULL, NULL),
+    (@quote_resource_id, 'es_ES', 'Presupuestos', NULL, NULL, NULL),
+    (@quote_resource_id, 'fr_FR', 'Devis', NULL, NULL, NULL),
+    (@quote_resource_id, 'it_IT', 'Preventivi', NULL, NULL, NULL),
+    (@quote_resource_id, 'nl_NL', 'Offertes', NULL, NULL, NULL),
+    (@quote_resource_id, 'ru_RU', 'Коммерческие предложения', NULL, NULL, NULL);
+
+-- The e-mails of the quote exchange.
+INSERT IGNORE INTO `message` (`name`, `secured`, `text_template_file_name`, `html_template_file_name`, `created_at`, `updated_at`) VALUES
+    ('quote_requested', NULL, 'quote_requested.txt', 'quote_requested.html', NOW(), NOW()),
+    ('quote_sent', NULL, 'quote_sent.txt', 'quote_sent.html', NOW(), NOW()),
+    ('quote_countered', NULL, 'quote_countered.txt', 'quote_countered.html', NOW(), NOW()),
+    ('quote_accepted', NULL, 'quote_accepted.txt', 'quote_accepted.html', NOW(), NOW()),
+    ('quote_rejected', NULL, 'quote_rejected.txt', 'quote_rejected.html', NOW(), NOW());
+
+SET @quote_requested_message_id := (SELECT `id` FROM `message` WHERE `name` = 'quote_requested');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@quote_requested_message_id, 'cs_CZ', NULL, 'Nový požadavek na nabídku {{ quote_ref }} na {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'de_DE', 'Nachricht an die Shop-Verantwortlichen, wenn ein Käufer ein Angebot anfragt', 'Neue Angebotsanfrage {{ quote_ref }} bei {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'en_US', 'Message sent to the shop managers when a buyer asks for a quote', 'New quote request {{ quote_ref }} on {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'es_ES', 'Mensaje enviado a los gestores de la tienda cuando un comprador pide un presupuesto', 'Nueva solicitud de presupuesto {{ quote_ref }} en {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'fr_FR', 'Message envoyé aux gestionnaires de la boutique quand un acheteur demande un devis', 'Nouvelle demande de devis {{ quote_ref }} sur {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'it_IT', 'Messaggio inviato ai gestori del negozio quando un acquirente richiede un preventivo', 'Nuova richiesta di preventivo {{ quote_ref }} su {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'nl_NL', 'Bericht aan de winkelbeheerders wanneer een koper een offerte aanvraagt', 'Nieuwe offerteaanvraag {{ quote_ref }} bij {{ config("store_name") }}'),
+    (@quote_requested_message_id, 'ru_RU', 'Сообщение, отправляемое менеджерам магазина, когда покупатель запрашивает коммерческое предложение', 'Новый запрос коммерческого предложения {{ quote_ref }} в {{ config("store_name") }}');
+
+SET @quote_sent_message_id := (SELECT `id` FROM `message` WHERE `name` = 'quote_sent');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@quote_sent_message_id, 'cs_CZ', NULL, 'Vaše nabídka {{ quote_ref }} na {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'de_DE', 'Nachricht an den Kunden, wenn der Shop ein Angebot sendet', 'Ihr Angebot {{ quote_ref }} bei {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'en_US', 'Message sent to the customer when the shop sends a quote', 'Your quote {{ quote_ref }} on {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'es_ES', 'Mensaje enviado al cliente cuando la tienda le envía un presupuesto', 'Su presupuesto {{ quote_ref }} en {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'fr_FR', 'Message envoyé au client quand la boutique lui envoie un devis', 'Votre devis {{ quote_ref }} sur {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'it_IT', 'Messaggio inviato al cliente quando il negozio gli invia un preventivo', 'Il tuo preventivo {{ quote_ref }} su {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'nl_NL', 'Bericht aan de klant wanneer de winkel een offerte verstuurt', 'Uw offerte {{ quote_ref }} bij {{ config("store_name") }}'),
+    (@quote_sent_message_id, 'ru_RU', 'Сообщение, отправляемое клиенту, когда магазин присылает коммерческое предложение', 'Ваше коммерческое предложение {{ quote_ref }} в {{ config("store_name") }}');
+
+SET @quote_countered_message_id := (SELECT `id` FROM `message` WHERE `name` = 'quote_countered');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@quote_countered_message_id, 'cs_CZ', NULL, 'Protinávrh k nabídce {{ quote_ref }} na {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'de_DE', 'Nachricht an die Shop-Verantwortlichen, wenn ein Käufer ein Angebot mit einem Gegenvorschlag beantwortet', 'Gegenvorschlag zum Angebot {{ quote_ref }} bei {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'en_US', 'Message sent to the shop managers when a buyer counters a quote', 'Counter-proposal on quote {{ quote_ref }} on {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'es_ES', 'Mensaje enviado a los gestores de la tienda cuando un comprador responde a un presupuesto con una contraoferta', 'Contraoferta sobre el presupuesto {{ quote_ref }} en {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'fr_FR', 'Message envoyé aux gestionnaires de la boutique quand un acheteur conteste un devis par une contre-proposition', 'Contre-proposition sur le devis {{ quote_ref }} sur {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'it_IT', 'Messaggio inviato ai gestori del negozio quando un acquirente risponde a un preventivo con una controproposta', 'Controproposta sul preventivo {{ quote_ref }} su {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'nl_NL', 'Bericht aan de winkelbeheerders wanneer een koper op een offerte antwoordt met een tegenvoorstel', 'Tegenvoorstel op offerte {{ quote_ref }} bij {{ config("store_name") }}'),
+    (@quote_countered_message_id, 'ru_RU', 'Сообщение, отправляемое менеджерам магазина, когда покупатель отвечает на предложение встречным предложением', 'Встречное предложение по коммерческому предложению {{ quote_ref }} в {{ config("store_name") }}');
+
+SET @quote_accepted_message_id := (SELECT `id` FROM `message` WHERE `name` = 'quote_accepted');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@quote_accepted_message_id, 'cs_CZ', NULL, 'Nabídka {{ quote_ref }} přijata na {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'de_DE', 'Nachricht an die Shop-Verantwortlichen, wenn ein Käufer ein Angebot annimmt', 'Angebot {{ quote_ref }} angenommen bei {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'en_US', 'Message sent to the shop managers when a buyer accepts a quote', 'Quote {{ quote_ref }} accepted on {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'es_ES', 'Mensaje enviado a los gestores de la tienda cuando un comprador acepta un presupuesto', 'Presupuesto {{ quote_ref }} aceptado en {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'fr_FR', 'Message envoyé aux gestionnaires de la boutique quand un acheteur accepte un devis', 'Devis {{ quote_ref }} accepté sur {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'it_IT', 'Messaggio inviato ai gestori del negozio quando un acquirente accetta un preventivo', 'Preventivo {{ quote_ref }} accettato su {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'nl_NL', 'Bericht aan de winkelbeheerders wanneer een koper een offerte accepteert', 'Offerte {{ quote_ref }} geaccepteerd bij {{ config("store_name") }}'),
+    (@quote_accepted_message_id, 'ru_RU', 'Сообщение, отправляемое менеджерам магазина, когда покупатель принимает коммерческое предложение', 'Коммерческое предложение {{ quote_ref }} принято в {{ config("store_name") }}');
+
+SET @quote_rejected_message_id := (SELECT `id` FROM `message` WHERE `name` = 'quote_rejected');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@quote_rejected_message_id, 'cs_CZ', NULL, 'Nabídka {{ quote_ref }} zamítnuta na {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'de_DE', 'Nachricht an die Shop-Verantwortlichen, wenn ein Käufer ein Angebot ablehnt', 'Angebot {{ quote_ref }} abgelehnt bei {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'en_US', 'Message sent to the shop managers when a buyer turns a quote down', 'Quote {{ quote_ref }} rejected on {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'es_ES', 'Mensaje enviado a los gestores de la tienda cuando un comprador rechaza un presupuesto', 'Presupuesto {{ quote_ref }} rechazado en {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'fr_FR', 'Message envoyé aux gestionnaires de la boutique quand un acheteur refuse un devis', 'Devis {{ quote_ref }} refusé sur {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'it_IT', 'Messaggio inviato ai gestori del negozio quando un acquirente rifiuta un preventivo', 'Preventivo {{ quote_ref }} rifiutato su {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'nl_NL', 'Bericht aan de winkelbeheerders wanneer een koper een offerte afwijst', 'Offerte {{ quote_ref }} afgewezen bij {{ config("store_name") }}'),
+    (@quote_rejected_message_id, 'ru_RU', 'Сообщение, отправляемое менеджерам магазина, когда покупатель отклоняет коммерческое предложение', 'Коммерческое предложение {{ quote_ref }} отклонено в {{ config("store_name") }}');
+
+-- ---------------------------------------------------------------------
+-- Translations: saving the texts of Thelia is ruled by the translations resource
+--
+-- The translations screen of the back office saved the Thelia catalogues under
+-- `admin.configuration.language` UPDATE, and the framework editor under
+-- `admin.configuration.translations` UPDATE. Both now ask for the translations
+-- resource. A profile that could save under the language resource (UPDATE = 2)
+-- keeps that ability: the bit is added to its translations row, or the row is
+-- created. The bits already there stay; replaying the section changes nothing.
+-- ---------------------------------------------------------------------
+
+UPDATE `profile_resource` AS `translations_access`
+INNER JOIN `resource` AS `translations_resource`
+    ON `translations_resource`.`id` = `translations_access`.`resource_id`
+    AND `translations_resource`.`code` = 'admin.configuration.translations'
+INNER JOIN `profile_resource` AS `language_access`
+    ON `language_access`.`profile_id` = `translations_access`.`profile_id`
+INNER JOIN `resource` AS `language_resource`
+    ON `language_resource`.`id` = `language_access`.`resource_id`
+    AND `language_resource`.`code` = 'admin.configuration.language'
+SET `translations_access`.`access` = `translations_access`.`access` | 2, `translations_access`.`updated_at` = NOW()
+WHERE (`language_access`.`access` & 2) = 2 AND (`translations_access`.`access` & 2) = 0;
+
+INSERT IGNORE INTO `profile_resource` (`profile_id`, `resource_id`, `access`, `created_at`, `updated_at`)
+SELECT `language_access`.`profile_id`, `translations_resource`.`id`, 2, NOW(), NOW()
+FROM `profile_resource` AS `language_access`
+INNER JOIN `resource` AS `language_resource`
+    ON `language_resource`.`id` = `language_access`.`resource_id`
+    AND `language_resource`.`code` = 'admin.configuration.language'
+INNER JOIN `resource` AS `translations_resource`
+    ON `translations_resource`.`code` = 'admin.configuration.translations'
+WHERE (`language_access`.`access` & 2) = 2;
+
+-- ---------------------------------------------------------------------
+-- Order approval requests
+--
+-- A buyer of a company whose order goes over one of their limits, over the
+-- approval threshold of the company (`company.approval_threshold`), or who
+-- has every order approved (`company_customer.approval_always`), freezes the
+-- cart in an `order_approval_request` with its lines
+-- (`order_approval_request_item`) and waits for an approver; every decision
+-- is kept in `order_approval_request_event`, and the coupons whose discount
+-- was frozen in `order_approval_request_coupon`. A cart rebuilt from an accepted
+-- request names it (`cart.order_approval_request_id`). Three settings and
+-- three e-mails come with them. A shop without a company is untouched.
+--
+-- Replayable: each table is created only when it is missing, each column,
+-- index and foreign key added only when missing, and the settings and the
+-- e-mails are inserted with INSERT IGNORE, which keeps what a shop changed.
+-- ---------------------------------------------------------------------
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'company' AND `COLUMN_NAME` = 'approval_threshold');
+SET @statement := IF(@add_column, 'ALTER TABLE `company` ADD COLUMN `approval_threshold` DECIMAL(16,6) COMMENT ''an order of a buyer of the company above this amount, taxes and delivery included, in the default currency, waits for an approver; NULL for no threshold'' AFTER `billing_address_id`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'company_customer' AND `COLUMN_NAME` = 'approval_always');
+SET @statement := IF(@add_column, 'ALTER TABLE `company_customer` ADD COLUMN `approval_always` TINYINT DEFAULT 0 NOT NULL COMMENT ''1 when every order of the buyer waits for an approver of the company'' AFTER `period`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_approval_request');
+SET @statement := IF(@create_table, 'CREATE TABLE `order_approval_request`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `company_id` INTEGER NOT NULL COMMENT \'the company the order is asked for\',
+    `customer_id` INTEGER COMMENT \'the buyer who asked; NULL once that account is deleted\',
+    `status` VARCHAR(16) DEFAULT \'pending\' NOT NULL COMMENT \'pending, accepted, rejected, expired or cancelled; only a pending request changes\',
+    `trigger_reasons` TEXT NOT NULL COMMENT \'JSON list of the rules that asked for the approval, each with its code, its message and its details\',
+    `buyer_comment` TEXT COMMENT \'what the buyer wrote to the approvers\',
+    `currency_id` INTEGER NOT NULL COMMENT \'the currency the cart was priced in, which the order is placed in\',
+    `total_amount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'what the order costs, taxes, delivery and gift wrapping included and discount removed, in the currency of the request, as frozen\',
+    `total_amount_default_currency` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'the same total in the default currency, at the rate of the moment it was frozen\',
+    `postage` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `postage_tax` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `postage_tax_rule_title` VARCHAR(255),
+    `discount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `delivery_address` TEXT COMMENT \'JSON copy of the delivery address of the cart; emptied when the buyer is anonymized\',
+    `invoice_address` TEXT COMMENT \'JSON copy of the invoice address of the cart; emptied when the buyer is anonymized\',
+    `delivery_module_id` INTEGER,
+    `payment_module_id` INTEGER,
+    `customer_payment_method_id` INTEGER COMMENT \'the stored payment method the cart named, a plain column\',
+    `gift_wrapping_id` INTEGER COMMENT \'the gift wrapping the cart named, a plain column\',
+    `gift_message` TEXT,
+    `gift_wrapping` TEXT COMMENT \'JSON copy of the gift wrapping line as frozen: code, title, description, price without taxes, tax rule, taxes\',
+    `delivery_date` DATE,
+    `delivery_slot_id` INTEGER COMMENT \'the delivery slot the cart named, a plain column\',
+    `expires_at` DATETIME NOT NULL COMMENT \'a pending request is expired from this moment on, whether or not the expiry command ran\',
+    `reminded_at` DATETIME COMMENT \'when the approvers were reminded, NULL while they were not\',
+    `decided_at` DATETIME,
+    `decided_by_customer_id` INTEGER COMMENT \'the approver of the company who decided, NULL when an administrator did or once that account is deleted\',
+    `decided_by_admin_id` INTEGER COMMENT \'the administrator who decided in place of an approver\',
+    `decision_reason` TEXT COMMENT \'the reason of a refusal or of a closing, shown to the buyer\',
+    `order_id` INTEGER COMMENT \'the order placed from the accepted request; one at most\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `order_approval_request_order_id_unique` (`order_id`),
+    INDEX `idx_order_approval_request_company_id_status` (`company_id`, `status`),
+    INDEX `idx_order_approval_request_status_expires_at` (`status`, `expires_at`),
+    INDEX `idx_order_approval_request_customer_id` (`customer_id`),
+    INDEX `idx_order_approval_request_currency_id` (`currency_id`),
+    INDEX `idx_order_approval_request_delivery_module_id` (`delivery_module_id`),
+    INDEX `idx_order_approval_request_payment_module_id` (`payment_module_id`),
+    INDEX `idx_order_approval_request_decided_by_customer_id` (`decided_by_customer_id`),
+    INDEX `idx_order_approval_request_decided_by_admin_id` (`decided_by_admin_id`),
+    CONSTRAINT `fk_order_approval_request_company_id`
+        FOREIGN KEY (`company_id`)
+        REFERENCES `company` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_customer_id`
+        FOREIGN KEY (`customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_order_approval_request_delivery_module_id`
+        FOREIGN KEY (`delivery_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_payment_module_id`
+        FOREIGN KEY (`payment_module_id`)
+        REFERENCES `module` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_decided_by_customer_id`
+        FOREIGN KEY (`decided_by_customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_decided_by_admin_id`
+        FOREIGN KEY (`decided_by_admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_order_id`
+        FOREIGN KEY (`order_id`)
+        REFERENCES `order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_approval_request' AND `COLUMN_NAME` = 'gift_wrapping');
+SET @statement := IF(@add_column, 'ALTER TABLE `order_approval_request` ADD COLUMN `gift_wrapping` TEXT COMMENT ''JSON copy of the gift wrapping line as frozen: code, title, description, price without taxes, tax rule, taxes'' AFTER `gift_message`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_approval_request_item');
+SET @statement := IF(@create_table, 'CREATE TABLE `order_approval_request_item`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `order_approval_request_id` INTEGER NOT NULL,
+    `product_id` INTEGER COMMENT \'NULL once the product is deleted\',
+    `product_sale_elements_id` INTEGER COMMENT \'NULL once the sale element is deleted: the line can no longer be ordered\',
+    `product_ref` VARCHAR(255),
+    `product_sale_elements_ref` VARCHAR(255),
+    `title` VARCHAR(255) NOT NULL COMMENT \'the title of the product in the language of the buyer when the cart was frozen\',
+    `quantity` DOUBLE DEFAULT 1 NOT NULL,
+    `price` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'the unit price without taxes, as the cart line held it\',
+    `promo_price` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'the unit promotional price without taxes, as the cart line held it\',
+    `promo` TINYINT DEFAULT 0 NOT NULL,
+    `taxed_price` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'the unit price the buyer is charged, taxes included, as frozen\',
+    `taxes` TEXT COMMENT \'JSON list of the taxes of one unit as frozen: title, description, amount, promo_amount\',
+    `bundle_composition` TEXT,
+    `price_list_id` INTEGER COMMENT \'the price list the cart line was priced by, a plain column\',
+    `subscription_plan_id` INTEGER COMMENT \'the subscription plan of the cart line, a plain column\',
+    `position` INTEGER DEFAULT 0 NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_order_approval_request_item_request_id` (`order_approval_request_id`),
+    INDEX `idx_order_approval_request_item_product_id` (`product_id`),
+    INDEX `idx_order_approval_request_item_pse_id` (`product_sale_elements_id`),
+    CONSTRAINT `fk_order_approval_request_item_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_item_product_id`
+        FOREIGN KEY (`product_id`)
+        REFERENCES `product` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_item_pse_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_approval_request_event');
+SET @statement := IF(@create_table, 'CREATE TABLE `order_approval_request_event`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `order_approval_request_id` INTEGER NOT NULL,
+    `action` VARCHAR(32) NOT NULL COMMENT \'what happened: created, commented, accepted, rejected, expired, cancelled, extended, reminded, resumed or ordered\',
+    `actor_type` VARCHAR(16) NOT NULL COMMENT \'who did it: customer, admin or system\',
+    `customer_id` INTEGER COMMENT \'the account that acted, NULL for an administrator, the system or once that account is deleted\',
+    `admin_id` INTEGER COMMENT \'the administrator who acted\',
+    `actor_name` VARCHAR(255) COMMENT \'the name of who acted, as it was then; emptied when that customer is anonymized\',
+    `comment` TEXT,
+    `created_at` DATETIME NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_order_approval_request_event_request_id` (`order_approval_request_id`),
+    INDEX `idx_order_approval_request_event_customer_id` (`customer_id`),
+    INDEX `idx_order_approval_request_event_admin_id` (`admin_id`),
+    CONSTRAINT `fk_order_approval_request_event_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_event_customer_id`
+        FOREIGN KEY (`customer_id`)
+        REFERENCES `customer` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_order_approval_request_event_admin_id`
+        FOREIGN KEY (`admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_approval_request_coupon');
+SET @statement := IF(@create_table, 'CREATE TABLE `order_approval_request_coupon`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `order_approval_request_id` INTEGER NOT NULL,
+    `coupon_id` INTEGER COMMENT \'the coupon whose discount was frozen; NULL once the coupon is deleted\',
+    `code` VARCHAR(45) COMMENT \'the code of the coupon when the cart was frozen, empty for a promotion that applies on its own\',
+    `amount` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL COMMENT \'what the coupon took off the cart when it was frozen, in the currency of the request\',
+    PRIMARY KEY (`id`),
+    INDEX `idx_order_approval_request_coupon_request_id` (`order_approval_request_id`),
+    INDEX `idx_order_approval_request_coupon_coupon_id` (`coupon_id`),
+    CONSTRAINT `fk_order_approval_request_coupon_request_id`
+        FOREIGN KEY (`order_approval_request_id`)
+        REFERENCES `order_approval_request` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_order_approval_request_coupon_coupon_id`
+        FOREIGN KEY (`coupon_id`)
+        REFERENCES `coupon` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `COLUMN_NAME` = 'order_approval_request_id');
+SET @statement := IF(@add_column, 'ALTER TABLE `cart` ADD COLUMN `order_approval_request_id` INTEGER COMMENT ''the accepted approval request the cart was rebuilt from: its lines keep the frozen prices of the request; NULL for any other cart'' AFTER `set_aside_cart_id`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `INDEX_NAME` = 'idx_cart_order_approval_request_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `cart` ADD INDEX `idx_cart_order_approval_request_id` (`order_approval_request_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_foreign_key := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLE_CONSTRAINTS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'cart' AND `CONSTRAINT_NAME` = 'fk_cart_order_approval_request_id');
+SET @statement := IF(@add_foreign_key, 'ALTER TABLE `cart` ADD CONSTRAINT `fk_cart_order_approval_request_id` FOREIGN KEY (`order_approval_request_id`) REFERENCES `order_approval_request` (`id`) ON UPDATE RESTRICT ON DELETE SET NULL', 'DO 0');
+PREPARE add_foreign_key_statement FROM @statement;
+EXECUTE add_foreign_key_statement;
+DEALLOCATE PREPARE add_foreign_key_statement;
+
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('order_approval_expiry_days', '7', 0, 0, NOW(), NOW()),
+    ('order_approval_reminder_hours', '24', 0, 0, NOW(), NOW()),
+    ('order_approval_self_approval', '0', 0, 0, NOW(), NOW());
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`)
+SELECT `config`.`id`, 'cs_CZ', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'de_DE', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'en_US', 'Days a pending order approval request waits for a decision before it expires (7 when invalid)', NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'es_ES', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'fr_FR', 'Jours pendant lesquels une demande de validation de commande attend une décision avant d\'expirer (7 si invalide)', NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'it_IT', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'nl_NL', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days'
+UNION ALL
+SELECT `config`.`id`, 'ru_RU', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_expiry_days';
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`)
+SELECT `config`.`id`, 'cs_CZ', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'de_DE', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'en_US', 'Hours before the expiry of a pending order approval request at which the approvers are reminded (0 for no reminder)', NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'es_ES', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'fr_FR', 'Heures avant l\'expiration d\'une demande de validation de commande auxquelles les valideurs reçoivent un rappel (0 pour aucun rappel)', NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'it_IT', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'nl_NL', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours'
+UNION ALL
+SELECT `config`.`id`, 'ru_RU', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_reminder_hours';
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`)
+SELECT `config`.`id`, 'cs_CZ', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'de_DE', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'en_US', 'Let a buyer who may approve orders approve their own requests (1) or not (0)', NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'es_ES', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'fr_FR', 'Autoriser un acheteur qui peut valider les commandes à valider ses propres demandes (1) ou non (0)', NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'it_IT', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'nl_NL', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval'
+UNION ALL
+SELECT `config`.`id`, 'ru_RU', NULL, NULL, NULL, NULL FROM `config` WHERE `config`.`name` = 'order_approval_self_approval';
+
+INSERT IGNORE INTO `message` (`name`, `secured`, `text_template_file_name`, `html_template_file_name`, `created_at`, `updated_at`) VALUES
+    ('order_approval_requested', NULL, 'order_approval_requested.txt', 'order_approval_requested.html', NOW(), NOW()),
+    ('order_approval_decided', NULL, 'order_approval_decided.txt', 'order_approval_decided.html', NOW(), NOW()),
+    ('order_approval_reminder', NULL, 'order_approval_reminder.txt', 'order_approval_reminder.html', NOW(), NOW());
+
+SET @order_approval_requested_message_id := (SELECT `id` FROM `message` WHERE `name` = 'order_approval_requested');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@order_approval_requested_message_id, 'cs_CZ', 'Žádost o schválení objednávky odeslaná schvalovatelům firmy', 'Žádost o schválení objednávky od {{ requester_name }} v {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'de_DE', 'An die Genehmiger eines Unternehmens gesendete Anfrage zur Bestellfreigabe', 'Bestellfreigabe angefordert von {{ requester_name }} bei {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'en_US', 'Order approval request sent to the approvers of a company', 'Order approval requested by {{ requester_name }} on {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'es_ES', 'Solicitud de aprobación de pedido enviada a los aprobadores de una empresa', 'Aprobación de pedido solicitada por {{ requester_name }} en {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'fr_FR', 'Demande de validation de commande envoyée aux valideurs d\'une société', 'Validation de commande demandée par {{ requester_name }} sur {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'it_IT', 'Richiesta di approvazione dell\'ordine inviata agli approvatori di un\'azienda', 'Approvazione dell\'ordine richiesta da {{ requester_name }} su {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'nl_NL', 'Verzoek om goedkeuring van een bestelling, verstuurd aan de goedkeurders van een bedrijf', 'Goedkeuring van bestelling aangevraagd door {{ requester_name }} bij {{ config("store_name") }}'),
+    (@order_approval_requested_message_id, 'ru_RU', 'Запрос на утверждение заказа, отправленный утверждающим компании', 'Запрос на утверждение заказа от {{ requester_name }} в {{ config("store_name") }}');
+
+SET @order_approval_decided_message_id := (SELECT `id` FROM `message` WHERE `name` = 'order_approval_decided');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@order_approval_decided_message_id, 'cs_CZ', 'Rozhodnutí o žádosti o schválení objednávky odeslané kupujícímu', '{% if status == "accepted" %}Vaše objednávka v {{ config("store_name") }} je schválena{% elseif status == "rejected" %}Vaše objednávka v {{ config("store_name") }} byla zamítnuta{% else %}Vaše žádost o schválení objednávky v {{ config("store_name") }} je uzavřena{% endif %}'),
+    (@order_approval_decided_message_id, 'de_DE', 'Entscheidung über eine Anfrage zur Bestellfreigabe, an den anfragenden Einkäufer gesendet', '{% if status == "accepted" %}Ihre Bestellung bei {{ config("store_name") }} ist freigegeben{% elseif status == "rejected" %}Ihre Bestellung bei {{ config("store_name") }} wurde abgelehnt{% else %}Ihre Anfrage zur Bestellfreigabe bei {{ config("store_name") }} ist abgeschlossen{% endif %}'),
+    (@order_approval_decided_message_id, 'en_US', 'Decision on an order approval request, sent to the buyer who asked', '{% if status == "accepted" %}Your order on {{ config("store_name") }} is approved{% elseif status == "rejected" %}Your order on {{ config("store_name") }} is declined{% else %}Your order approval request on {{ config("store_name") }} is closed{% endif %}'),
+    (@order_approval_decided_message_id, 'es_ES', 'Decisión sobre una solicitud de aprobación de pedido, enviada al comprador que la hizo', '{% if status == "accepted" %}Su pedido en {{ config("store_name") }} ha sido aprobado{% elseif status == "rejected" %}Su pedido en {{ config("store_name") }} ha sido rechazado{% else %}Su solicitud de aprobación de pedido en {{ config("store_name") }} está cerrada{% endif %}'),
+    (@order_approval_decided_message_id, 'fr_FR', 'Décision sur une demande de validation de commande, envoyée à l\'acheteur qui l\'a faite', '{% if status == "accepted" %}Votre commande sur {{ config("store_name") }} est validée{% elseif status == "rejected" %}Votre commande sur {{ config("store_name") }} est refusée{% else %}Votre demande de validation de commande sur {{ config("store_name") }} est close{% endif %}'),
+    (@order_approval_decided_message_id, 'it_IT', 'Decisione su una richiesta di approvazione dell\'ordine, inviata all\'acquirente che l\'ha fatta', '{% if status == "accepted" %}Il tuo ordine su {{ config("store_name") }} è approvato{% elseif status == "rejected" %}Il tuo ordine su {{ config("store_name") }} è rifiutato{% else %}La tua richiesta di approvazione su {{ config("store_name") }} è chiusa{% endif %}'),
+    (@order_approval_decided_message_id, 'nl_NL', 'Beslissing over een verzoek om goedkeuring van een bestelling, verstuurd aan de aanvrager', '{% if status == "accepted" %}Uw bestelling bij {{ config("store_name") }} is goedgekeurd{% elseif status == "rejected" %}Uw bestelling bij {{ config("store_name") }} is afgewezen{% else %}Uw verzoek om goedkeuring bij {{ config("store_name") }} is gesloten{% endif %}'),
+    (@order_approval_decided_message_id, 'ru_RU', 'Решение по запросу на утверждение заказа, отправленное покупателю', '{% if status == "accepted" %}Ваш заказ в {{ config("store_name") }} утверждён{% elseif status == "rejected" %}Ваш заказ в {{ config("store_name") }} отклонён{% else %}Ваш запрос на утверждение заказа в {{ config("store_name") }} закрыт{% endif %}');
+
+SET @order_approval_reminder_message_id := (SELECT `id` FROM `message` WHERE `name` = 'order_approval_reminder');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@order_approval_reminder_message_id, 'cs_CZ', 'Připomínka odeslaná schvalovatelům firmy před vypršením žádosti o schválení objednávky', 'Žádost o schválení objednávky v {{ config("store_name") }} brzy vyprší'),
+    (@order_approval_reminder_message_id, 'de_DE', 'Erinnerung an die Genehmiger eines Unternehmens vor Ablauf einer Anfrage zur Bestellfreigabe', 'Eine Anfrage zur Bestellfreigabe bei {{ config("store_name") }} läuft bald ab'),
+    (@order_approval_reminder_message_id, 'en_US', 'Reminder sent to the approvers of a company before an order approval request expires', 'An order approval request expires soon on {{ config("store_name") }}'),
+    (@order_approval_reminder_message_id, 'es_ES', 'Recordatorio enviado a los aprobadores de una empresa antes de que caduque una solicitud de aprobación de pedido', 'Una solicitud de aprobación de pedido caduca pronto en {{ config("store_name") }}'),
+    (@order_approval_reminder_message_id, 'fr_FR', 'Rappel envoyé aux valideurs d\'une société avant l\'expiration d\'une demande de validation de commande', 'Une demande de validation de commande expire bientôt sur {{ config("store_name") }}'),
+    (@order_approval_reminder_message_id, 'it_IT', 'Promemoria inviato agli approvatori di un\'azienda prima della scadenza di una richiesta di approvazione dell\'ordine', 'Una richiesta di approvazione dell\'ordine su {{ config("store_name") }} scade a breve'),
+    (@order_approval_reminder_message_id, 'nl_NL', 'Herinnering aan de goedkeurders van een bedrijf voordat een verzoek om goedkeuring van een bestelling verloopt', 'Een verzoek om goedkeuring van een bestelling bij {{ config("store_name") }} verloopt binnenkort'),
+    (@order_approval_reminder_message_id, 'ru_RU', 'Напоминание утверждающим компании перед истечением срока запроса на утверждение заказа', 'Срок запроса на утверждение заказа в {{ config("store_name") }} скоро истекает');
+
+-- ---------------------------------------------------------------------
+-- Back-office hook of the Prices and promotions section of the menu
+-- ---------------------------------------------------------------------
+-- The back-office theme renders `main.top-menu-pricing` in the Prices and
+-- promotions section of the menu, so that a module adds a link to it. A module
+-- listens to a hook only if the hook has a row: without this one, the link never
+-- shows. The hook goes in only when no back-office hook has its code, its English
+-- title only for the languages it has none in. The script can be replayed.
+-- ---------------------------------------------------------------------
+
+INSERT INTO `hook` (`code`, `type`, `by_module`, `block`, `native`, `activate`, `position`, `created_at`, `updated_at`)
+SELECT `missing`.`code`, 2, 0, `missing`.`block`, 1, 1, 1, NOW(), NOW()
+FROM (
+    SELECT 'main.top-menu-pricing' AS `code`, 1 AS `block`
+) AS `missing`
+WHERE NOT EXISTS (SELECT 1 FROM `hook` WHERE `hook`.`code` = `missing`.`code` AND `hook`.`type` = 2);
+
+INSERT INTO `hook_i18n` (`id`, `locale`, `title`, `chapo`, `description`)
+SELECT `hook`.`id`, `lang`.`locale`, IF(`lang`.`locale` = 'en_US', `missing`.`title`, NULL), NULL, NULL
+FROM (
+    SELECT 'main.top-menu-pricing' AS `code`, 'Main - top menu pricing' AS `title`
+) AS `missing`
+JOIN `hook` ON `hook`.`code` = `missing`.`code` AND `hook`.`type` = 2
+JOIN (SELECT DISTINCT `locale` FROM `lang`) AS `lang`
+WHERE NOT EXISTS (SELECT 1 FROM `hook_i18n` WHERE `hook_i18n`.`id` = `hook`.`id` AND `hook_i18n`.`locale` = `lang`.`locale`);
+
+-- ---------------------------------------------------------------------
+-- Suppliers
+--
+-- A supplier (`supplier`), its contacts (`supplier_contact`) and its closures
+-- (`supplier_closure`), and the link of a product sale element to the suppliers
+-- it is bought from (`product_sale_elements_supplier`): reference, price in the
+-- currency of the supplier, pack, minimum, own lead time, main supplier. Three
+-- rights come with them; the profiles that manage the products receive them.
+-- Replaying the script changes nothing.
+-- ---------------------------------------------------------------------
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `name` VARCHAR(255) NOT NULL,
+    `active` TINYINT DEFAULT 1 NOT NULL COMMENT \'an inactive supplier (0) keeps its links and its orders but is offered nowhere\',
+    `order_email` VARCHAR(255) COMMENT \'the address purchase orders are sent to\',
+    `address1` VARCHAR(255),
+    `address2` VARCHAR(255),
+    `zipcode` VARCHAR(20),
+    `city` VARCHAR(255),
+    `country_id` INTEGER,
+    `phone` VARCHAR(20),
+    `currency_id` INTEGER NOT NULL COMMENT \'the currency the prices of the supplier are in, the default currency of the shop when created\',
+    `lead_time_days` INTEGER COMMENT \'calendar days from sending an order to its delivery, closures not counted; NULL: unknown\',
+    `minimum_order_amount` DECIMAL(16,6) COMMENT \'minimum amount of an order excluding taxes, in the currency of the supplier; NULL: none\',
+    `free_shipping_amount` DECIMAL(16,6) COMMENT \'amount excluding taxes from which delivery is free, in the currency of the supplier; NULL: none\',
+    `payment_terms` VARCHAR(255),
+    `note` TEXT COMMENT \'a note for the shop administrators, never sent to the supplier\',
+    `sending_mode` VARCHAR(16) DEFAULT \'manual\' NOT NULL COMMENT \'orders created at a sale: manual (left as drafts) or automatic (sent at once)\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_country_id` (`country_id`),
+    INDEX `idx_supplier_currency_id` (`currency_id`),
+    CONSTRAINT `fk_supplier_country_id`
+        FOREIGN KEY (`country_id`)
+        REFERENCES `country` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_supplier_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_contact');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier_contact`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_id` INTEGER NOT NULL,
+    `name` VARCHAR(255) NOT NULL,
+    `role` VARCHAR(255),
+    `email` VARCHAR(255),
+    `phone` VARCHAR(20),
+    `position` INTEGER DEFAULT 0 NOT NULL,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_contact_supplier_id` (`supplier_id`),
+    CONSTRAINT `fk_supplier_contact_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_closure');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier_closure`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_id` INTEGER NOT NULL,
+    `starts_on` DATE NOT NULL COMMENT \'first day of the closure\',
+    `ends_on` DATE NOT NULL COMMENT \'last day of the closure, included\',
+    `label` VARCHAR(255),
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_closure_supplier_id_ends_on` (`supplier_id`, `ends_on`),
+    CONSTRAINT `fk_supplier_closure_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'product_sale_elements_supplier');
+SET @statement := IF(@create_table, 'CREATE TABLE `product_sale_elements_supplier`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `product_sale_elements_id` INTEGER NOT NULL,
+    `supplier_id` INTEGER NOT NULL,
+    `supplier_ref` VARCHAR(255) COMMENT \'the reference of the combination at the supplier\',
+    `price` DECIMAL(16,6) COMMENT \'unit price excluding taxes, in the currency of the supplier; NULL: not entered\',
+    `pack_quantity` DOUBLE COMMENT \'the supplier sells by this many units (6, 12); NULL: by the unit\',
+    `minimum_quantity` DOUBLE COMMENT \'the smallest quantity the supplier takes; NULL: none\',
+    `lead_time_days` INTEGER COMMENT \'own lead time in days, before the one of the supplier; NULL: the supplier one\',
+    `is_main` TINYINT DEFAULT 0 NOT NULL COMMENT \'1 for the main supplier of the combination, one at most, kept by the service\',
+    `do_not_reorder` TINYINT DEFAULT 0 NOT NULL COMMENT \'1: never ordered from this supplier any more\',
+    `position` INTEGER DEFAULT 0 NOT NULL COMMENT \'order of the links, the next one replaces an unavailable main supplier\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_pse_supplier_pse_id_supplier_id` (`product_sale_elements_id`, `supplier_id`),
+    INDEX `idx_pse_supplier_supplier_id` (`supplier_id`),
+    CONSTRAINT `fk_pse_supplier_product_sale_elements_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_pse_supplier_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+-- Which of the three resources this run creates: only those are granted below, so a replay
+-- never gives back a right an administrator took away since.
+SET @supplier_resource_is_new := (SELECT COUNT(*) = 0 FROM `resource` WHERE `code` = 'admin.supplier');
+SET @supplier_order_resource_is_new := (SELECT COUNT(*) = 0 FROM `resource` WHERE `code` = 'admin.supplier-order');
+SET @purchase_price_resource_is_new := (SELECT COUNT(*) = 0 FROM `resource` WHERE `code` = 'admin.purchase-price');
+
+-- The back office needs the resources to exist before a profile can be granted them.
+INSERT IGNORE INTO `resource` (`code`, `created_at`, `updated_at`) VALUES
+    ('admin.supplier', NOW(), NOW()),
+    ('admin.supplier-order', NOW(), NOW()),
+    ('admin.purchase-price', NOW(), NOW());
+
+SET @supplier_resource_id := (SELECT `id` FROM `resource` WHERE `code` = 'admin.supplier');
+
+INSERT IGNORE INTO `resource_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@supplier_resource_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@supplier_resource_id, 'de_DE', 'Lieferanten', NULL, NULL, NULL),
+    (@supplier_resource_id, 'en_US', 'Suppliers', NULL, NULL, NULL),
+    (@supplier_resource_id, 'es_ES', 'Proveedores', NULL, NULL, NULL),
+    (@supplier_resource_id, 'fr_FR', 'Fournisseurs', NULL, NULL, NULL),
+    (@supplier_resource_id, 'it_IT', 'Fornitori', NULL, NULL, NULL),
+    (@supplier_resource_id, 'nl_NL', 'Leveranciers', NULL, NULL, NULL),
+    (@supplier_resource_id, 'ru_RU', 'Поставщики', NULL, NULL, NULL);
+
+SET @supplier_order_resource_id := (SELECT `id` FROM `resource` WHERE `code` = 'admin.supplier-order');
+
+INSERT IGNORE INTO `resource_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@supplier_order_resource_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'de_DE', 'Lieferantenbestellungen', NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'en_US', 'Supplier orders', NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'es_ES', 'Pedidos a proveedores', NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'fr_FR', 'Commandes fournisseur', NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'it_IT', 'Ordini ai fornitori', NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'nl_NL', 'Leveranciersbestellingen', NULL, NULL, NULL),
+    (@supplier_order_resource_id, 'ru_RU', 'Заказы поставщикам', NULL, NULL, NULL);
+
+SET @purchase_price_resource_id := (SELECT `id` FROM `resource` WHERE `code` = 'admin.purchase-price');
+
+INSERT IGNORE INTO `resource_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@purchase_price_resource_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'de_DE', 'Einkaufspreise und Margen', NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'en_US', 'Purchase prices and margins', NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'es_ES', 'Precios de compra y márgenes', NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'fr_FR', 'Prix d''achat et marges', NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'it_IT', 'Prezzi d''acquisto e margini', NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'nl_NL', 'Inkoopprijzen en marges', NULL, NULL, NULL),
+    (@purchase_price_resource_id, 'ru_RU', 'Закупочные цены и маржа', NULL, NULL, NULL);
+
+-- The profiles that manage the products receive the rights just created, with the same access.
+INSERT IGNORE INTO `profile_resource` (`profile_id`, `resource_id`, `access`, `created_at`, `updated_at`)
+SELECT `profile_resource`.`profile_id`, `new_resource`.`id`, `profile_resource`.`access`, NOW(), NOW()
+FROM `profile_resource`
+INNER JOIN `resource` `product_resource` ON `product_resource`.`id` = `profile_resource`.`resource_id` AND `product_resource`.`code` = 'admin.product'
+INNER JOIN `resource` `new_resource` ON (`new_resource`.`code` = 'admin.supplier' AND @supplier_resource_is_new)
+    OR (`new_resource`.`code` = 'admin.supplier-order' AND @supplier_order_resource_is_new)
+    OR (`new_resource`.`code` = 'admin.purchase-price' AND @purchase_price_resource_is_new);
+
+-- ---------------------------------------------------------------------
+-- Supplier orders
+--
+-- A supplier order (`supplier_order`), its lines (`supplier_order_line`), its
+-- receptions (`supplier_order_reception`) and what each reception brought in
+-- (`supplier_order_reception_line`). The restock date a merchant entered on a
+-- product sale element is kept apart (`entered_restock_date`): `restock_date`
+-- follows the sent supplier orders and comes back to it once none is expected.
+-- A setting numbers the orders and an e-mail carries them to the supplier.
+-- Replaying the script changes nothing.
+-- ---------------------------------------------------------------------
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_order');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier_order`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `ref` VARCHAR(45) NOT NULL,
+    `supplier_id` INTEGER NOT NULL,
+    `currency_id` INTEGER NOT NULL,
+    `state` VARCHAR(20) DEFAULT \'draft\' NOT NULL COMMENT \'draft, sent, partially_received, received, closed or cancelled\',
+    `order_id` INTEGER COMMENT \'the customer order the supplier order was created for (sale-triggered), NULL otherwise\',
+    `sent_at` DATETIME,
+    `expected_on` DATE COMMENT \'the expected delivery of the order: the latest line date when sent, editable\',
+    `acknowledged_on` DATE COMMENT \'date of the acknowledgement of the supplier\',
+    `acknowledgement_ref` VARCHAR(255) COMMENT \'reference the supplier gave the order\',
+    `message` TEXT COMMENT \'the message sent with the order\',
+    `updates_restock_date` TINYINT DEFAULT 1 NOT NULL COMMENT \'1: its expected dates update the restock date of preorder combinations\',
+    `resend_needed` TINYINT DEFAULT 0 NOT NULL COMMENT \'1: changed after it was sent, offer to send it again\',
+    `alert` VARCHAR(32) COMMENT \'what the merchant must look at: send_failed, supplier_inactive, source_order_cancelled; NULL: nothing\',
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE INDEX `uk_supplier_order_ref` (`ref`),
+    INDEX `idx_supplier_order_order_id_supplier_id` (`order_id`, `supplier_id`),
+    INDEX `idx_supplier_order_supplier_id_state` (`supplier_id`, `state`),
+    INDEX `idx_supplier_order_state` (`state`),
+    INDEX `idx_supplier_order_currency_id` (`currency_id`),
+    CONSTRAINT `fk_supplier_order_supplier_id`
+        FOREIGN KEY (`supplier_id`)
+        REFERENCES `supplier` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_supplier_order_currency_id`
+        FOREIGN KEY (`currency_id`)
+        REFERENCES `currency` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+    CONSTRAINT `fk_supplier_order_order_id`
+        FOREIGN KEY (`order_id`)
+        REFERENCES `order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+-- A customer order paid again after a cancellation, or edited once its order was sent, orders again
+-- from the same supplier: one order per customer order and supplier is no longer a unique key.
+-- A plain index keeps the lookups.
+SET @drop_unique := (SELECT COUNT(*) > 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_order' AND `INDEX_NAME` = 'uk_supplier_order_order_id_supplier_id');
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_order' AND `INDEX_NAME` = 'idx_supplier_order_order_id_supplier_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `supplier_order` ADD INDEX `idx_supplier_order_order_id_supplier_id` (`order_id`, `supplier_id`)', 'DO 0');
+PREPARE supplier_order_index_statement FROM @statement;
+EXECUTE supplier_order_index_statement;
+DEALLOCATE PREPARE supplier_order_index_statement;
+SET @statement := IF(@drop_unique, 'ALTER TABLE `supplier_order` DROP INDEX `uk_supplier_order_order_id_supplier_id`', 'DO 0');
+PREPARE supplier_order_index_statement FROM @statement;
+EXECUTE supplier_order_index_statement;
+DEALLOCATE PREPARE supplier_order_index_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_order_line');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier_order_line`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_order_id` INTEGER NOT NULL,
+    `product_sale_elements_id` INTEGER COMMENT \'NULL once the combination is deleted: the line keeps its ref and title\',
+    `product_sale_elements_ref` VARCHAR(255) NOT NULL COMMENT \'ref of the combination, frozen when the line is added\',
+    `supplier_ref` VARCHAR(255),
+    `title` VARCHAR(255) NOT NULL COMMENT \'title frozen when the line is added\',
+    `unit_price` DECIMAL(16,6) COMMENT \'unit price excluding taxes in the currency of the order, frozen; NULL: unknown\',
+    `quantity` DOUBLE NOT NULL,
+    `confirmed_quantity` DOUBLE COMMENT \'quantity the supplier confirmed; NULL: not confirmed\',
+    `received_quantity` DOUBLE DEFAULT 0 NOT NULL,
+    `expected_on` DATE COMMENT \'expected delivery computed when the order is sent\',
+    `confirmed_on` DATE COMMENT \'delivery date the supplier confirmed\',
+    `position` INTEGER DEFAULT 0 NOT NULL,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_order_line_supplier_order_id` (`supplier_order_id`),
+    INDEX `idx_supplier_order_line_product_sale_elements_id` (`product_sale_elements_id`),
+    CONSTRAINT `fk_supplier_order_line_supplier_order_id`
+        FOREIGN KEY (`supplier_order_id`)
+        REFERENCES `supplier_order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_supplier_order_line_product_sale_elements_id`
+        FOREIGN KEY (`product_sale_elements_id`)
+        REFERENCES `product_sale_elements` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_order_reception');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier_order_reception`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_order_id` INTEGER NOT NULL,
+    `admin_id` INTEGER COMMENT \'the admin who received; NULL from the command line or once the admin is gone\',
+    `received_at` DATETIME NOT NULL,
+    `cancelled_at` DATETIME COMMENT \'when the reception was cancelled by an inverse write\',
+    `cancelled_by_admin_id` INTEGER,
+    `created_at` TIMESTAMP NULL,
+    `updated_at` TIMESTAMP NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_supplier_order_reception_supplier_order_id` (`supplier_order_id`),
+    INDEX `idx_supplier_order_reception_admin_id` (`admin_id`),
+    INDEX `idx_supplier_order_reception_cancelled_by_admin_id` (`cancelled_by_admin_id`),
+    CONSTRAINT `fk_supplier_order_reception_supplier_order_id`
+        FOREIGN KEY (`supplier_order_id`)
+        REFERENCES `supplier_order` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_supplier_order_reception_admin_id`
+        FOREIGN KEY (`admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL,
+    CONSTRAINT `fk_supplier_order_reception_cancelled_by_admin_id`
+        FOREIGN KEY (`cancelled_by_admin_id`)
+        REFERENCES `admin` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE SET NULL
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @create_table := (SELECT COUNT(*) = 0 FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'supplier_order_reception_line');
+SET @statement := IF(@create_table, 'CREATE TABLE `supplier_order_reception_line`
+(
+    `id` INTEGER NOT NULL AUTO_INCREMENT,
+    `supplier_order_reception_id` INTEGER NOT NULL,
+    `supplier_order_line_id` INTEGER NOT NULL,
+    `quantity` DOUBLE NOT NULL,
+    PRIMARY KEY (`id`),
+    INDEX `idx_so_reception_line_reception_id` (`supplier_order_reception_id`),
+    INDEX `idx_so_reception_line_line_id` (`supplier_order_line_id`),
+    CONSTRAINT `fk_so_reception_line_reception_id`
+        FOREIGN KEY (`supplier_order_reception_id`)
+        REFERENCES `supplier_order_reception` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE,
+    CONSTRAINT `fk_so_reception_line_line_id`
+        FOREIGN KEY (`supplier_order_line_id`)
+        REFERENCES `supplier_order_line` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB CHARACTER SET=\'utf8mb4\' COLLATE=\'utf8mb4_general_ci\' ROW_FORMAT=DYNAMIC;', 'DO 0');
+PREPARE create_table_statement FROM @statement;
+EXECUTE create_table_statement;
+DEALLOCATE PREPARE create_table_statement;
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'product_sale_elements' AND `COLUMN_NAME` = 'entered_restock_date');
+SET @statement := IF(@add_column, 'ALTER TABLE `product_sale_elements` ADD COLUMN `entered_restock_date` DATE COMMENT ''restock date the merchant entered; restock_date shows it again once no sent supplier order expects the combination'' AFTER `low_stock_threshold`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+-- Every restock date written so far was entered by the merchant: it is kept once, when the column comes.
+SET @statement := IF(@add_column, 'UPDATE `product_sale_elements` SET `entered_restock_date` = `restock_date`', 'DO 0');
+PREPARE copy_restock_statement FROM @statement;
+EXECUTE copy_restock_statement;
+DEALLOCATE PREPARE copy_restock_statement;
+
+-- Settings. INSERT IGNORE leaves a value a shop already wrote.
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('supplier_order_ref_format', 'PO%08d', 0, 0, NOW(), NOW());
+
+SET @supplier_order_ref_format_config_id := (SELECT `id` FROM `config` WHERE `name` = 'supplier_order_ref_format');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@supplier_order_ref_format_config_id, 'cs_CZ', NULL, NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'de_DE', 'Format der Referenz einer Lieferantenbestellung, ein printf-Muster für die Folgenummer (PO%08d, wenn ungültig)', NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'en_US', 'Format of the reference of a supplier order, a printf pattern for its sequence number (PO%08d when invalid)', NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'es_ES', 'Formato de la referencia de un pedido a proveedor, un patrón printf para su número de secuencia (PO%08d si no es válido)', NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'fr_FR', 'Format de la référence d''une commande fournisseur, un motif printf pour son numéro de séquence (PO%08d si invalide)', NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'it_IT', 'Formato del riferimento di un ordine al fornitore, un modello printf per il suo numero di sequenza (PO%08d se non valido)', NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'nl_NL', 'Formaat van de referentie van een leveranciersbestelling, een printf-patroon voor het volgnummer (PO%08d indien ongeldig)', NULL, NULL, NULL),
+    (@supplier_order_ref_format_config_id, 'ru_RU', 'Формат номера заказа поставщику, шаблон printf для порядкового номера (PO%08d, если значение недопустимо)', NULL, NULL, NULL);
+
+INSERT IGNORE INTO `message` (`name`, `secured`, `text_template_file_name`, `html_template_file_name`, `created_at`, `updated_at`) VALUES
+    ('supplier_order', NULL, 'supplier_order.txt', 'supplier_order.html', NOW(), NOW());
+
+SET @supplier_order_message_id := (SELECT `id` FROM `message` WHERE `name` = 'supplier_order');
+
+INSERT IGNORE INTO `message_i18n` (`id`, `locale`, `title`, `subject`) VALUES
+    (@supplier_order_message_id, 'cs_CZ', NULL, 'Objednávka {{ supplier_order_ref }} od {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'de_DE', 'An einen Lieferanten gesendete Bestellung', 'Bestellung {{ supplier_order_ref }} von {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'en_US', 'Purchase order sent to a supplier', 'Purchase order {{ supplier_order_ref }} from {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'es_ES', 'Pedido enviado a un proveedor', 'Pedido {{ supplier_order_ref }} de {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'fr_FR', 'Bon de commande envoyé à un fournisseur', 'Bon de commande {{ supplier_order_ref }} de {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'it_IT', 'Ordine d''acquisto inviato a un fornitore', 'Ordine d''acquisto {{ supplier_order_ref }} da {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'nl_NL', 'Inkooporder verstuurd naar een leverancier', 'Inkooporder {{ supplier_order_ref }} van {{ config("store_name") }}'),
+    (@supplier_order_message_id, 'ru_RU', 'Заказ, отправленный поставщику', 'Заказ {{ supplier_order_ref }} от {{ config("store_name") }}');
+
+-- ---------------------------------------------------------------------
+-- Margins: the cost of each order line, frozen when the order is placed.
+-- The orders placed before keep an unknown cost (NULL): nothing is
+-- recomputed. Replaying the script changes nothing.
+-- ---------------------------------------------------------------------
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_product' AND `COLUMN_NAME` = 'unit_cost');
+SET @statement := IF(@add_column, 'ALTER TABLE `order_product` ADD COLUMN `unit_cost` DECIMAL(16,6) COMMENT ''unit cost excluding taxes of the line in the default currency, frozen when the order is placed; NULL: unknown, never zero; set on product and bundle lines only'' AFTER `mpn`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+-- Replenishment: what to order again and how much. The sales aggregates read the order lines
+-- of a combination over a period of orders: both columns are indexed.
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order' AND `INDEX_NAME` = 'idx_order_created_at');
+SET @statement := IF(@add_index, 'ALTER TABLE `order` ADD INDEX `idx_order_created_at` (`created_at`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_product' AND `INDEX_NAME` = 'idx_order_product_product_sale_elements_id');
+SET @statement := IF(@add_index, 'ALTER TABLE `order_product` ADD INDEX `idx_order_product_product_sale_elements_id` (`product_sale_elements_id`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('replenishment_forecast_days', '90', 0, 0, NOW(), NOW()),
+    ('replenishment_coverage_days', '30', 0, 0, NOW(), NOW());
+
+SET @replenishment_forecast_days_config_id := (SELECT `id` FROM `config` WHERE `name` = 'replenishment_forecast_days');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@replenishment_forecast_days_config_id, 'cs_CZ', 'Počet dní minulých prodejů, z nichž prognóza doplnění počítá průměr (90, pokud je neplatný)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'de_DE', 'Tage vergangener Verkäufe, deren Durchschnitt die Nachbestellprognose bildet (90, wenn ungültig)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'en_US', 'Days of past sales the replenishment forecast averages (90 when invalid)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'es_ES', 'Días de ventas pasadas que promedia la previsión de reaprovisionamiento (90 si no es válido)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'fr_FR', 'Jours de ventes passées dont la prévision de réapprovisionnement fait la moyenne (90 si invalide)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'it_IT', 'Giorni di vendite passate di cui la previsione di riassortimento fa la media (90 se non valido)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'nl_NL', 'Dagen aan eerdere verkopen waarvan de aanvullingsprognose het gemiddelde neemt (90 indien ongeldig)', NULL, NULL, NULL),
+    (@replenishment_forecast_days_config_id, 'ru_RU', 'Число дней прошлых продаж, по которым прогноз пополнения считает среднее (90, если значение недопустимо)', NULL, NULL, NULL);
+
+SET @replenishment_coverage_days_config_id := (SELECT `id` FROM `config` WHERE `name` = 'replenishment_coverage_days');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@replenishment_coverage_days_config_id, 'cs_CZ', 'Počet dní prodejů, které objednávka doplnění pokryje po dodání (30, pokud je neplatný)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'de_DE', 'Tage an Verkäufen, die eine Nachbestellung nach ihrer Lieferung abdeckt (30, wenn ungültig)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'en_US', 'Days of sales a replenishment order covers after its delivery (30 when invalid)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'es_ES', 'Días de ventas que cubre un pedido de reaprovisionamiento tras su entrega (30 si no es válido)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'fr_FR', 'Jours de ventes qu''une commande de réapprovisionnement couvre après sa livraison (30 si invalide)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'it_IT', 'Giorni di vendite che un ordine di riassortimento copre dopo la consegna (30 se non valido)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'nl_NL', 'Dagen aan verkopen die een aanvullingsbestelling na levering dekt (30 indien ongeldig)', NULL, NULL, NULL),
+    (@replenishment_coverage_days_config_id, 'ru_RU', 'Число дней продаж, которые заказ на пополнение покрывает после поставки (30, если значение недопустимо)', NULL, NULL, NULL);
+
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('sales_forecast_mode', 'simple', 0, 0, NOW(), NOW());
+
+SET @sales_forecast_mode_config_id := (SELECT `id` FROM `config` WHERE `name` = 'sales_forecast_mode');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@sales_forecast_mode_config_id, 'cs_CZ', 'Způsob prognózy prodejů pro doplnění: simple (průměr posledních dní) nebo seasonal (stejné období loni, upravené o vývoj), simple, pokud je neplatný', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'de_DE', 'Methode der Verkaufsprognose für die Nachbestellung: simple (Durchschnitt der letzten Tage) oder seasonal (gleicher Zeitraum im Vorjahr, um den Trend korrigiert), simple, wenn ungültig', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'en_US', 'How the replenishment forecasts the sales: simple (the average of the last days) or seasonal (the same period a year earlier, scaled by the trend), simple when invalid', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'es_ES', 'Método de previsión de ventas del reaprovisionamiento: simple (media de los últimos días) o seasonal (mismo periodo del año anterior, corregido por la tendencia), simple si no es válido', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'fr_FR', 'Méthode de prévision des ventes du réapprovisionnement : simple (moyenne des derniers jours) ou seasonal (même période l''an dernier, corrigée de l''évolution), simple si invalide', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'it_IT', 'Metodo di previsione delle vendite del riassortimento: simple (media degli ultimi giorni) o seasonal (stesso periodo dell''anno precedente, corretto dalla tendenza), simple se non valido', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'nl_NL', 'Methode van de verkoopprognose voor aanvulling: simple (gemiddelde van de laatste dagen) of seasonal (dezelfde periode vorig jaar, gecorrigeerd met de trend), simple indien ongeldig', NULL, NULL, NULL),
+    (@sales_forecast_mode_config_id, 'ru_RU', 'Метод прогноза продаж для пополнения: simple (среднее за последние дни) или seasonal (тот же период прошлого года с поправкой на динамику), simple, если значение недопустимо', NULL, NULL, NULL);
+
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('overstock_coverage_days', '180', 0, 0, NOW(), NOW());
+
+SET @overstock_coverage_days_config_id := (SELECT `id` FROM `config` WHERE `name` = 'overstock_coverage_days');
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`) VALUES
+    (@overstock_coverage_days_config_id, 'cs_CZ', 'Počet dní předpokládaných prodejů, které smí zásoba pokrýt, než ji zpráva o nadměrných zásobách uvede (180, pokud je neplatný)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'de_DE', 'Anzahl der prognostizierten Verkaufstage, die ein Bestand abdecken darf, bevor ihn der Überbestandsbericht auflistet (180, wenn ungültig)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'en_US', 'Days of forecast sales a stock may cover before the overstock report lists it (180 when invalid)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'es_ES', 'Días de ventas previstas que un stock puede cubrir antes de que el informe de sobrestock lo incluya (180 si no es válido)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'fr_FR', 'Nombre de jours de ventes prévues qu''un stock peut couvrir avant d''être listé par le rapport de surstock (180 si invalide)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'it_IT', 'Giorni di vendite previste che una scorta può coprire prima di essere elencata dal rapporto sulle eccedenze (180 se non valido)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'nl_NL', 'Aantal dagen verwachte verkoop dat een voorraad mag dekken voordat het overvoorraadrapport hem vermeldt (180 indien ongeldig)', NULL, NULL, NULL),
+    (@overstock_coverage_days_config_id, 'ru_RU', 'Число дней прогнозных продаж, которое может покрывать запас, прежде чем его укажет отчёт об избытке запасов (180, если значение недопустимо)', NULL, NULL, NULL);
+
+-- ---------------------------------------------------------------------
+-- Purchase price of a sale element
+--
+-- `product_sale_elements.purchase_price` is the unit cost of the combination, the
+-- figure a stock valuation needs. Empty means not entered, which is not the same
+-- as a cost of zero: no existing shop changes behaviour and no row is rewritten.
+-- The column is added only when missing, so the script can be replayed.
+-- ---------------------------------------------------------------------
+
+SET @add_column := (SELECT COUNT(*) = 0 FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'product_sale_elements' AND `COLUMN_NAME` = 'purchase_price');
+SET @statement := IF(@add_column, 'ALTER TABLE `product_sale_elements` ADD `purchase_price` DECIMAL(16,6) COMMENT \'the unit cost of the combination, in the currency of the shop accounts; NULL: not entered (0 is a real cost). Never shown on the front\' AFTER `reference_unit_quantity`', 'DO 0');
+PREPARE add_column_statement FROM @statement;
+EXECUTE add_column_statement;
+DEALLOCATE PREPARE add_column_statement;
+
+-- ---------------------------------------------------------------------
+-- Reference of the combination on an order line
+--
+-- The stock rotation and dormant stock reports match the sales of a period to
+-- the combinations by `order_product.product_sale_elements_ref`. Without an index
+-- that join compares every line to every combination: over 100,000 combinations
+-- and as many lines the rotation took 108 s. The index is added only when
+-- missing, so the script can be replayed.
+-- ---------------------------------------------------------------------
+
+SET @add_index := (SELECT COUNT(*) = 0 FROM `information_schema`.`STATISTICS` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_NAME` = 'order_product' AND `INDEX_NAME` = 'idx_order_product_sale_elements_ref');
+SET @statement := IF(@add_index, 'ALTER TABLE `order_product` ADD INDEX `idx_order_product_sale_elements_ref` (`product_sale_elements_ref`)', 'DO 0');
+PREPARE add_index_statement FROM @statement;
+EXECUTE add_index_statement;
+DEALLOCATE PREPARE add_index_statement;
+
+-- ---------------------------------------------------------------------
+-- Dashboard low stock limit
+--
+-- `dashboard_low_stock_limit` caps the number of products the dashboard lists
+-- as running low on stock. INSERT IGNORE leaves a value a shop already wrote.
+-- Replaying the script changes nothing.
+-- ---------------------------------------------------------------------
+
+INSERT IGNORE INTO `config` (`name`, `value`, `secured`, `hidden`, `created_at`, `updated_at`) VALUES
+    ('dashboard_low_stock_limit', '5', 0, 0, NOW(), NOW());
+
+INSERT IGNORE INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `postscriptum`)
+SELECT `config`.`id`, 'de_DE', 'Anzahl der Produkte, die das Dashboard als knapp im Bestand auflistet, von 0 bis 100 (5 bei ungültigem Wert)', NULL, NULL, NULL
+FROM `config` WHERE `config`.`name` = 'dashboard_low_stock_limit'
+UNION ALL
+SELECT `config`.`id`, 'en_US', 'Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)', NULL, NULL, NULL
+FROM `config` WHERE `config`.`name` = 'dashboard_low_stock_limit'
+UNION ALL
+SELECT `config`.`id`, 'es_ES', 'Número de productos que el panel lista con stock bajo, de 0 a 100 (5 si no es válido)', NULL, NULL, NULL
+FROM `config` WHERE `config`.`name` = 'dashboard_low_stock_limit'
+UNION ALL
+SELECT `config`.`id`, 'fr_FR', 'Nombre de produits que le tableau de bord liste comme en stock bas, de 0 à 100 (5 si invalide)', NULL, NULL, NULL
+FROM `config` WHERE `config`.`name` = 'dashboard_low_stock_limit'
+UNION ALL
+SELECT `config`.`id`, 'nl_NL', 'Aantal producten dat het dashboard toont als bijna uitverkocht, van 0 tot 100 (5 bij een ongeldige waarde)', NULL, NULL, NULL
+FROM `config` WHERE `config`.`name` = 'dashboard_low_stock_limit'
+UNION ALL
+SELECT `config`.`id`, 'ru_RU', 'Количество товаров с низким запасом, которое показывает панель управления, от 0 до 100 (5 при неверном значении)', NULL, NULL, NULL
+FROM `config` WHERE `config`.`name` = 'dashboard_low_stock_limit';
 
 SET FOREIGN_KEY_CHECKS = 1;

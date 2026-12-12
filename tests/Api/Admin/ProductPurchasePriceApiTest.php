@@ -1,0 +1,123 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * This file is part of the Thelia package.
+ * http://www.thelia.net
+ *
+ * (c) OpenStudio <info@thelia.net>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Thelia\Tests\Api\Admin;
+
+use Thelia\Core\Security\AccessManager;
+use Thelia\Core\Security\Resource\AdminResources;
+use Thelia\Model\Map\ProductSaleElementsTableMap;
+use Thelia\Model\ProductSaleElements;
+use Thelia\Model\ProductSaleElementsQuery;
+use Thelia\Test\ApiTestCase;
+
+/**
+ * The purchase price of a combination is a commercial figure: an administrator with the
+ * right on the purchase prices writes and reads it, nobody else sees it, the front never.
+ */
+final class ProductPurchasePriceApiTest extends ApiTestCase
+{
+    private const ALL_ACCESSES = [AccessManager::VIEW, AccessManager::CREATE, AccessManager::UPDATE, AccessManager::DELETE];
+
+    public function testTheAdminWritesAndReadsThePurchasePrice(): void
+    {
+        $token = $this->authenticateAsAdmin();
+        $combination = $this->combination();
+
+        $response = $this->jsonRequest('PATCH', '/api/admin/product_sale_elements/'.$combination->getId(), [
+            'purchasePrice' => 12.5,
+        ], $token, 'merge-patch+json');
+
+        self::assertJsonResponseSuccessful($response);
+        self::assertSame('12.500000', (string) ProductSaleElementsQuery::create()->findPk($combination->getId())->getPurchasePrice());
+        $read = self::decodeJson($this->jsonRequest('GET', '/api/admin/product_sale_elements/'.$combination->getId(), token: $token));
+        self::assertSame(12.5, (float) $read['purchasePrice']);
+    }
+
+    public function testAZeroCostIsKeptAndNotMistakenForNoCost(): void
+    {
+        $token = $this->authenticateAsAdmin();
+        $combination = $this->combination();
+
+        $this->jsonRequest('PATCH', '/api/admin/product_sale_elements/'.$combination->getId(), ['purchasePrice' => 0], $token, 'merge-patch+json');
+
+        self::assertNotNull(ProductSaleElementsQuery::create()->findPk($combination->getId())->getPurchasePrice());
+    }
+
+    public function testANegativePurchasePriceIsRefused(): void
+    {
+        $response = $this->jsonRequest('PATCH', '/api/admin/product_sale_elements/'.$this->combination()->getId(), [
+            'purchasePrice' => -1,
+        ], $this->authenticateAsAdmin(), 'merge-patch+json');
+
+        self::assertSame(422, $response->getStatusCode(), (string) $response->getContent());
+    }
+
+    public function testTheFrontNeverReadsThePurchasePrice(): void
+    {
+        $combination = $this->combination();
+        $combination->setPurchasePrice('12.5')->save();
+
+        $response = $this->jsonRequest('GET', '/api/front/product_sale_elements/'.$combination->getId());
+
+        self::assertJsonResponseSuccessful($response);
+        self::assertArrayNotHasKey('purchasePrice', self::decodeJson($response));
+        self::assertStringNotContainsString('purchasePrice', (string) $response->getContent());
+
+        $product = $this->jsonRequest('GET', '/api/front/products/'.$combination->getProductId());
+        self::assertStringNotContainsString('purchasePrice', (string) $product->getContent());
+    }
+
+    public function testWithoutThePurchasePriceRightThePriceIsNotReadAndWritingItIsRefused(): void
+    {
+        $combination = $this->combination();
+        $combination->setPurchasePrice('12.5')->save();
+        $token = $this->authenticateAsAdmin($this->createFixtureFactory()->restrictedAdmin([AdminResources::PRODUCT => self::ALL_ACCESSES]));
+
+        $read = $this->jsonRequest('GET', '/api/admin/product_sale_elements/'.$combination->getId(), token: $token);
+        self::assertJsonResponseSuccessful($read);
+        self::assertArrayNotHasKey('purchasePrice', self::decodeJson($read));
+
+        $refused = $this->jsonRequest('PATCH', '/api/admin/product_sale_elements/'.$combination->getId(), ['purchasePrice' => 1, 'ref' => 'RENAMED-'.$combination->getId()], $token, 'merge-patch+json');
+        self::assertSame(403, $refused->getStatusCode(), (string) $refused->getContent());
+        ProductSaleElementsTableMap::clearInstancePool();
+        $stored = ProductSaleElementsQuery::create()->findPk($combination->getId());
+        self::assertSame('12.500000', (string) $stored?->getPurchasePrice());
+        self::assertNotSame('RENAMED-'.$combination->getId(), $stored?->getRef(), 'a refused request writes nothing');
+
+        $withoutThePrice = $this->jsonRequest('PATCH', '/api/admin/product_sale_elements/'.$combination->getId(), ['ref' => 'RENAMED-'.$combination->getId()], $token, 'merge-patch+json');
+        self::assertJsonResponseSuccessful($withoutThePrice);
+    }
+
+    public function testWithThePurchasePriceRightThePriceIsRead(): void
+    {
+        $combination = $this->combination();
+        $combination->setPurchasePrice('12.5')->save();
+        $token = $this->authenticateAsAdmin($this->createFixtureFactory()->restrictedAdmin([
+            AdminResources::PRODUCT => self::ALL_ACCESSES,
+            AdminResources::PURCHASE_PRICE => self::ALL_ACCESSES,
+        ]));
+
+        $read = self::decodeJson($this->jsonRequest('GET', '/api/admin/product_sale_elements/'.$combination->getId(), token: $token));
+
+        self::assertSame(12.5, (float) $read['purchasePrice']);
+    }
+
+    private function combination(): ProductSaleElements
+    {
+        $factory = $this->createFixtureFactory();
+        $product = $factory->product($factory->category(), $factory->taxRule(), $factory->currency());
+
+        return $factory->productSaleElement($product);
+    }
+}

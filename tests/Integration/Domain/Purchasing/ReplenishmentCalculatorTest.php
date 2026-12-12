@@ -1,0 +1,457 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * This file is part of the Thelia package.
+ * http://www.thelia.net
+ *
+ * (c) OpenStudio <info@thelia.net>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Thelia\Tests\Integration\Domain\Purchasing;
+
+use Thelia\Domain\Catalog\Stock\OutOfStockPolicy;
+use Thelia\Domain\Purchasing\Enum\SupplierOrderState;
+use Thelia\Domain\Purchasing\Event\SupplierOrderCreatedEvent;
+use Thelia\Domain\Purchasing\Replenishment\ReplenishmentCalculator;
+use Thelia\Domain\Purchasing\Replenishment\ReplenishmentCandidateReader;
+use Thelia\Domain\Purchasing\Replenishment\ReplenishmentDraftCreator;
+use Thelia\Domain\Purchasing\Replenishment\ReplenishmentItem;
+use Thelia\Domain\Purchasing\Replenishment\ReplenishmentPlan;
+use Thelia\Domain\Purchasing\Replenishment\ReplenishmentPlanCache;
+use Thelia\Domain\Purchasing\Supplier\OrderingSupplierResolver;
+use Thelia\Domain\Purchasing\SupplierOrder\Exception\SupplierOrderRefusedException;
+use Thelia\Domain\Purchasing\SupplierOrder\SupplierOrderReceiver;
+use Thelia\Domain\Purchasing\SupplierOrder\SupplierOrderRefAllocator;
+use Thelia\Domain\Purchasing\SupplierOrder\SupplierOrderService;
+use Thelia\Domain\Sequence\GaplessSequenceGenerator;
+use Thelia\Model\ConfigQuery;
+use Thelia\Model\OrderProduct;
+use Thelia\Model\OrderStatus;
+use Thelia\Model\ProductSaleElements;
+use Thelia\Model\SupplierOrder;
+use Thelia\Model\SupplierOrderLineQuery;
+use Thelia\Model\SupplierOrderQuery;
+use Thelia\Test\FixtureFactory;
+use Thelia\Test\IntegrationTestCase;
+
+final class ReplenishmentCalculatorTest extends IntegrationTestCase
+{
+    use PurchasingFixtures;
+
+    private FixtureFactory $factory;
+
+    private ReplenishmentCalculator $calculator;
+
+    private \DateTimeImmutable $today;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->factory = $this->createFixtureFactory();
+        $this->calculator = $this->getService(ReplenishmentCalculator::class);
+        $this->today = new \DateTimeImmutable('today');
+        ConfigQuery::write('low_stock_threshold', '5');
+        ConfigQuery::write('replenishment_forecast_days', '90');
+        ConfigQuery::write('replenishment_coverage_days', '30');
+    }
+
+    protected function tearDown(): void
+    {
+        ConfigQuery::resetCache();
+
+        parent::tearDown();
+    }
+
+    public function testAnItemAtItsThresholdIsToOrderUntilWhatIsExpectedCoversIt(): void
+    {
+        $item = $this->stocked(3.0);
+        $supplier = $this->supplier();
+        $this->link($supplier, $item, ['isMain' => 1]);
+
+        self::assertSame(3.0, $this->proposed($item)?->proposedQuantity, 'stock 3, threshold 5: back above the threshold');
+
+        $service = $this->getService(SupplierOrderService::class);
+        $order = $service->createDraft($supplier->getId());
+        $service->addLine($order->getId(), $item->getId(), 10.0, 'en_US');
+        $service->markSent($order->getId(), $this->today);
+
+        self::assertNull($this->proposed($item), 'with 10 expected, nothing more to order');
+    }
+
+    public function testAThresholdOfZeroIsAThresholdNotTheOneOfTheShop(): void
+    {
+        $atZero = $this->stocked(0.0, ['threshold' => 0.0]);
+        $aboveZero = $this->stocked(1.0, ['threshold' => 0.0]);
+
+        self::assertNotNull($this->proposed($atZero), 'at its threshold of zero');
+        self::assertNull($this->proposed($aboveZero), 'above its own threshold of zero, under the 5 of the shop');
+    }
+
+    public function testAnItemThatSellsIsToOrderAboveItsThresholdAndComesByThePack(): void
+    {
+        $item = $this->stocked(30.0);
+        $supplier = $this->supplier(['leadTimeDays' => 20]);
+        $link = $this->link($supplier, $item, ['isMain' => 1]);
+        $link->setPackQuantity(6.0)->save($this->getPropelConnection());
+        $this->sold($item, 180.0);
+
+        $proposed = $this->proposed($item);
+
+        self::assertNotNull($proposed, '2 a day for 20 days is more than the 30 in stock');
+        self::assertEqualsWithDelta(2.0, $proposed->forecast->perDay, 0.000001);
+        // 2 a day over 20 days to the arrival and 30 days after it: 100, less 30 in stock.
+        self::assertEqualsWithDelta(100.0, $proposed->need, 0.000001);
+        self::assertSame(72.0, $proposed->proposedQuantity, '70 rounded up to the pack of 6');
+    }
+
+    public function testTheMinimumComesBeforeThePack(): void
+    {
+        self::assertSame(12.0, ReplenishmentCalculator::proposedQuantity(4.0, 0.0, 0.0, -1.0, 10.0, 6.0));
+
+        $item = $this->stocked(3.0);
+        $link = $this->link($this->supplier(), $item, ['isMain' => 1]);
+        $link->setMinimumQuantity(10.0)->setPackQuantity(6.0)->save($this->getPropelConnection());
+
+        self::assertSame(12.0, $this->proposed($item)?->proposedQuantity, 'a need of 3 raised to 10, then to 12');
+    }
+
+    public function testADecimalNeedIsNotRoundedBeforeThePack(): void
+    {
+        // A need of 2.6 kg over 0.3 kg in stock leaves 2.3: 2.5 by packs of a quarter. Rounding the
+        // need to 3 first would have given 2.75.
+        self::assertSame(2.5, ReplenishmentCalculator::proposedQuantity(2.6, 0.3, 0.0, 0.0, null, 0.25, 3));
+        self::assertSame(2.3, ReplenishmentCalculator::proposedQuantity(2.6, 0.3, 0.0, 0.0, null, null, 3));
+        self::assertSame(3.0, ReplenishmentCalculator::proposedQuantity(2.6, 0.3, 0.0, 0.0, null, null, 0), 'a stock sold by the piece');
+    }
+
+    public function testAClosureOfTheSupplierRaisesTheQuantityAndGivesTheDayToOrderBefore(): void
+    {
+        $open = $this->stocked(30.0);
+        $closed = $this->stocked(30.0);
+        $openSupplier = $this->supplier(['leadTimeDays' => 20]);
+        $closedSupplier = $this->supplier(['leadTimeDays' => 20]);
+        $this->link($openSupplier, $open, ['isMain' => 1]);
+        $this->link($closedSupplier, $closed, ['isMain' => 1]);
+        $this->sold($open, 180.0);
+        $this->sold($closed, 180.0);
+        $startsOn = $this->today->modify('+10 days');
+        $this->closure($closedSupplier, $startsOn->format('Y-m-d'), $startsOn->modify('+20 days')->format('Y-m-d'));
+
+        $plan = $this->plan();
+
+        self::assertSame(70.0, $plan->item($open->getId())?->proposedQuantity);
+        // The 21 days of closure push the arrival back: 2 a day for 21 more days.
+        self::assertSame(112.0, $plan->item($closed->getId())?->proposedQuantity);
+        self::assertSame($startsOn->modify('-1 day')->format('Y-m-d'), $plan->group($closedSupplier->getId())?->orderBefore?->format('Y-m-d'));
+        self::assertSame($startsOn->format('Y-m-d'), $plan->group($closedSupplier->getId())?->closure?->startsOn->format('Y-m-d'));
+        self::assertNull($plan->group($openSupplier->getId())?->orderBefore);
+    }
+
+    public function testCreatingTheOrdersGivesOneDraftPerSupplierAndTheItemsStayWithTheirDraft(): void
+    {
+        $first = $this->stocked(3.0);
+        $second = $this->stocked(2.0);
+        $firstSupplier = $this->supplier();
+        $secondSupplier = $this->supplier();
+        $this->link($firstSupplier, $first, ['isMain' => 1]);
+        $this->link($secondSupplier, $second, ['isMain' => 1]);
+
+        $drafts = $this->getService(ReplenishmentDraftCreator::class)->createDrafts([
+            $firstSupplier->getId() => [$first->getId() => 3.0],
+            $secondSupplier->getId() => [$second->getId() => 4.0],
+        ], 'en_US');
+
+        self::assertCount(2, $drafts);
+        self::assertSame([$firstSupplier->getId(), $secondSupplier->getId()], array_map(static fn ($draft): int => $draft->getSupplierId(), $drafts));
+        self::assertSame(4.0, SupplierOrderLineQuery::create()->filterBySupplierOrderId($drafts[1]->getId())->findOne()?->getQuantity());
+
+        $plan = $this->plan();
+
+        self::assertSame(3.0, $plan->item($first->getId())?->expected->inDraft, 'still listed, its draft shown');
+        self::assertSame(0.0, $plan->item($first->getId())?->proposedQuantity, 'the draft holds what is to order');
+        self::assertSame(4.0, $plan->item($second->getId())?->expected->inDraft);
+    }
+
+    public function testAnArticleIsOnlyOrderedFromASupplierTheScreenOffers(): void
+    {
+        $item = $this->stocked(0.0);
+        $offered = $this->supplier();
+        $this->link($offered, $item, ['isMain' => 1]);
+        $inactive = $this->supplier(['active' => 0]);
+        $this->link($inactive, $item, ['position' => 1]);
+        $notAgain = $this->supplier();
+        $this->link($notAgain, $item, ['position' => 2, 'doNotReorder' => 1]);
+        $virtual = $this->stocked(0.0);
+        $virtual->getProduct()?->setVirtual(1)->save($this->getPropelConnection());
+        $this->link($offered, $virtual, ['isMain' => 1]);
+        $creator = $this->getService(ReplenishmentDraftCreator::class);
+        $before = SupplierOrderQuery::create()->count();
+
+        foreach ([
+            'not linked' => [$this->supplier()->getId(), $item->getId()],
+            'inactive' => [$inactive->getId(), $item->getId()],
+            'not ordered from again' => [$notAgain->getId(), $item->getId()],
+            'a virtual article' => [$offered->getId(), $virtual->getId()],
+        ] as $case => [$supplierId, $itemId]) {
+            try {
+                // The valid supplier comes first: a refusal further down writes nothing either.
+                $creator->createDrafts([$offered->getId() => [$item->getId() => 1.0], $supplierId => [$itemId => 1.0]], 'en_US');
+                self::fail($case.': refused');
+            } catch (SupplierOrderRefusedException $refusal) {
+                self::assertSame(SupplierOrderRefusedException::NOT_ORDERED_FROM, $refusal->getReason(), $case);
+            }
+        }
+
+        self::assertSame($before, SupplierOrderQuery::create()->count(), 'no draft written');
+    }
+
+    public function testTheDraftsAreCreatedAllAtOnceOrNone(): void
+    {
+        $first = $this->stocked(0.0);
+        $second = $this->stocked(0.0);
+        $firstSupplier = $this->supplier();
+        $secondSupplier = $this->supplier();
+        $this->link($firstSupplier, $first, ['isMain' => 1]);
+        $this->link($secondSupplier, $second, ['isMain' => 1]);
+        // The first draft gets PO00001001; every reference the second one could take is taken.
+        $this->getService(GaplessSequenceGenerator::class)->set(SupplierOrderRefAllocator::SEQUENCE_NAME, 1000, $this->getPropelConnection());
+        ConfigQuery::write(SupplierOrderRefAllocator::CONFIG_FORMAT, SupplierOrderRefAllocator::DEFAULT_FORMAT);
+
+        foreach (range(1002, 1006) as $number) {
+            (new SupplierOrder())
+                ->setRef(\sprintf(SupplierOrderRefAllocator::DEFAULT_FORMAT, $number))
+                ->setSupplierId($firstSupplier->getId())
+                ->setCurrencyId($firstSupplier->getCurrencyId())
+                ->setState(SupplierOrderState::Draft->value)
+                ->save($this->getPropelConnection());
+        }
+
+        $created = [];
+        $this->getService('event_dispatcher')->addListener(SupplierOrderCreatedEvent::class, static function (SupplierOrderCreatedEvent $event) use (&$created): void {
+            $created[] = $event;
+        });
+
+        try {
+            $this->getService(ReplenishmentDraftCreator::class)->createDrafts([
+                $firstSupplier->getId() => [$first->getId() => 3.0],
+                $secondSupplier->getId() => [$second->getId() => 4.0],
+            ], 'en_US');
+            self::fail('the second draft cannot be numbered');
+        } catch (\LogicException) {
+        }
+
+        // The test runs in a transaction of its own, so a nested rollback leaves the rows in sight:
+        // what shows the first draft was not committed apart is that nothing was announced.
+        self::assertSame([], $created, 'one transaction for the lot: no draft committed on its own');
+        self::assertFalse($this->getPropelConnection()->isCommitable(), 'the whole lot rolled back');
+    }
+
+    public function testThePlanKeptIsForgottenWhenADraftIsCreatedOrAnOrderReceived(): void
+    {
+        $cache = $this->getService(ReplenishmentPlanCache::class);
+        $cache->clear();
+        $item = $this->stocked(0.0);
+        $supplier = $this->supplier();
+        $this->link($supplier, $item, ['isMain' => 1]);
+        $other = $this->stocked(0.0);
+        $this->link($supplier, $other, ['isMain' => 1]);
+
+        self::assertNotNull($cache->plan($this->today)->item($item->getId()));
+
+        $item->setQuantity(100.0)->save($this->getPropelConnection());
+        self::assertNotNull($cache->plan($this->today)->item($item->getId()), 'kept: a stock moved by hand shows within the lifetime');
+
+        [$draft] = $this->getService(ReplenishmentDraftCreator::class)->createDrafts([$supplier->getId() => [$other->getId() => 1.0]], 'en_US');
+        self::assertNull($cache->plan($this->today)->item($item->getId()), 'a draft created: computed again');
+
+        $item->setQuantity(0.0)->save($this->getPropelConnection());
+        self::assertNull($cache->plan($this->today)->item($item->getId()), 'kept again');
+
+        $this->getService(SupplierOrderService::class)->markSent($draft->getId(), $this->today);
+        $line = SupplierOrderLineQuery::create()->filterBySupplierOrderId($draft->getId())->findOne();
+        $item->setQuantity(100.0)->save($this->getPropelConnection());
+        $cache->refresh($this->today);
+        $item->setQuantity(0.0)->save($this->getPropelConnection());
+        $this->getService(SupplierOrderReceiver::class)->receive($draft->getId(), [$line?->getId() => 1.0], null);
+        self::assertNotNull($cache->plan($this->today)->item($item->getId()), 'a reception: computed again');
+        $cache->clear();
+    }
+
+    public function testCancelledAndUnpaidOrdersAreNotSales(): void
+    {
+        $item = $this->stocked(30.0);
+        $this->link($this->supplier(['leadTimeDays' => 20]), $item, ['isMain' => 1]);
+        $this->sold($item, 180.0, OrderStatus::CODE_CANCELED);
+        $this->sold($item, 180.0, OrderStatus::CODE_NOT_PAID);
+
+        self::assertNull($this->proposed($item), 'no sale counted, 30 in stock is above the threshold');
+    }
+
+    public function testTheOwnLeadTimeOfTheLinkWinsAndAnEmptyOneIsUnknown(): void
+    {
+        $own = $this->stocked(3.0);
+        $none = $this->stocked(3.0);
+        $supplier = $this->supplier(['leadTimeDays' => 20]);
+        $this->link($supplier, $own, ['isMain' => 1, 'leadTimeDays' => 4]);
+        $unknown = $this->supplier();
+        $this->link($unknown, $none, ['isMain' => 1]);
+
+        $plan = $this->plan();
+
+        self::assertSame(4, $plan->item($own->getId())?->leadTime->days);
+        self::assertTrue($plan->item($own->getId())?->leadTime->known);
+        self::assertSame($this->today->modify('+4 days')->format('Y-m-d'), $plan->item($own->getId())?->arrivalOn->format('Y-m-d'));
+        self::assertSame(0, $plan->item($none->getId())?->leadTime->days);
+        self::assertFalse($plan->item($none->getId())?->leadTime->known, 'shown as an unknown lead time');
+    }
+
+    public function testAnInactiveMainSupplierGivesWayToTheNextOneThenToNoSupplier(): void
+    {
+        $item = $this->stocked(3.0);
+        $main = $this->supplier(['active' => 0]);
+        $next = $this->supplier();
+        $this->link($main, $item, ['isMain' => 1]);
+        $this->link($next, $item, ['position' => 1]);
+        $alone = $this->stocked(3.0);
+        $this->link($this->supplier(['active' => 0]), $alone, ['isMain' => 1]);
+
+        $plan = $this->plan();
+
+        self::assertContains($item->getId(), $this->idsOf($plan, $next->getId()));
+        self::assertSame([$next->getId()], array_keys($plan->item($item->getId())->linkedSuppliers ?? []));
+        self::assertContains($alone->getId(), $this->idsOf($plan, null), 'no active supplier: the group without a supplier');
+        self::assertNull($plan->group(null)?->supplierName);
+    }
+
+    public function testTheItemsNotToReplenishAreLeftOut(): void
+    {
+        $offline = $this->stocked(0.0);
+        $offline->getProduct()?->setVisible(0)->save($this->getPropelConnection());
+        $atEachSale = $this->stocked(-4.0);
+        $atEachSale->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value)->save($this->getPropelConnection());
+        $notAgain = $this->stocked(0.0);
+        $this->link($this->supplier(), $notAgain, ['isMain' => 1, 'doNotReorder' => 1]);
+        $inactiveThenNotAgain = $this->stocked(0.0);
+        $this->link($this->supplier(['active' => 0]), $inactiveThenNotAgain, ['isMain' => 1]);
+        $this->link($this->supplier(), $inactiveThenNotAgain, ['position' => 1, 'doNotReorder' => 1]);
+        $kept = $this->stocked(0.0);
+
+        $plan = $this->plan();
+
+        self::assertNull($plan->item($offline->getId()), 'a product off line');
+        self::assertNull($plan->item($atEachSale->getId()), 'ordered at each sale: its stock below zero is expected');
+        self::assertNull($plan->item($notAgain->getId()), 'its only supplier is not ordered from again');
+        self::assertContains($inactiveThenNotAgain->getId(), $this->idsOf($plan, null), 'an inactive main supplier and the other one not ordered from again: listed without a supplier');
+        self::assertNotNull($plan->item($kept->getId()), 'no supplier at all: listed without one');
+    }
+
+    public function testOnlyTheItemsOfTheSupplierAsked(): void
+    {
+        $mine = $this->stocked(0.0);
+        $other = $this->stocked(0.0);
+        $supplier = $this->supplier();
+        $this->link($supplier, $mine, ['isMain' => 1]);
+        $this->link($this->supplier(), $other, ['isMain' => 1]);
+
+        $plan = $this->calculator->compute($this->today, $supplier->getId());
+
+        self::assertNotNull($plan->item($mine->getId()));
+        self::assertNull($plan->item($other->getId()));
+        self::assertCount(1, $plan->groups);
+    }
+
+    public function testAGroupAddsUpItsLinesAndWhatIsLeftForFreeShipping(): void
+    {
+        $item = $this->stocked(3.0);
+        $supplier = $this->supplier();
+        $supplier->setFreeShippingAmount('100')->save($this->getPropelConnection());
+        $this->link($supplier, $item, ['isMain' => 1, 'price' => '4.5']);
+
+        $group = $this->plan()->group($supplier->getId());
+
+        self::assertSame('13.500000', $group?->total(), '3 at 4.5');
+        self::assertSame('86.500000', $group?->remainingForFreeShipping());
+    }
+
+    public function testTheSupplierToOrderFromIsTheOneTheResolverChooses(): void
+    {
+        $items = $this->saleElements($this->factory, 5);
+        $inactive = $this->supplier(['active' => 0]);
+        [$first, $second, $third] = [$this->supplier(), $this->supplier(), $this->supplier()];
+        // Main inactive: the next by position.
+        $this->link($inactive, $items[0], ['isMain' => 1]);
+        $this->link($third, $items[0], ['position' => 2]);
+        $this->link($second, $items[0], ['position' => 1]);
+        // Main not ordered again: the next one.
+        $this->link($first, $items[1], ['isMain' => 1, 'doNotReorder' => 1]);
+        $this->link($second, $items[1]);
+        // Same position: the first link created.
+        $this->link($third, $items[2]);
+        $this->link($first, $items[2]);
+        // The main one wins over a better position.
+        $this->link($first, $items[3], ['position' => 0]);
+        $this->link($second, $items[3], ['isMain' => 1, 'position' => 5]);
+        // Nothing to order from.
+        $this->link($inactive, $items[4], ['isMain' => 1]);
+
+        $ids = array_map(static fn (ProductSaleElements $item): int => $item->getId(), $items);
+        $resolved = array_map(static fn ($link): int => $link->getSupplierId(), $this->getService(OrderingSupplierResolver::class)->forSaleElements($ids));
+        $read = [];
+
+        foreach ($this->getService(ReplenishmentCandidateReader::class)->candidates($ids) as $candidate) {
+            if (null !== $candidate->supplierId) {
+                $read[$candidate->productSaleElementsId] = $candidate->supplierId;
+            }
+        }
+
+        ksort($resolved);
+        ksort($read);
+        self::assertSame([$ids[0] => $second->getId(), $ids[1] => $second->getId(), $ids[2] => $third->getId(), $ids[3] => $second->getId()], $read);
+        self::assertSame($resolved, $read);
+    }
+
+    private function plan(): ReplenishmentPlan
+    {
+        return $this->calculator->compute($this->today);
+    }
+
+    private function proposed(ProductSaleElements $item): ?ReplenishmentItem
+    {
+        return $this->plan()->item($item->getId());
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function idsOf(ReplenishmentPlan $plan, ?int $supplierId): array
+    {
+        return array_map(static fn (ReplenishmentItem $item): int => $item->productSaleElementsId, $plan->group($supplierId)->items ?? []);
+    }
+
+    /**
+     * @param array{threshold?: float} $values
+     */
+    private function stocked(float $stock, array $values = []): ProductSaleElements
+    {
+        [$item] = $this->saleElements($this->factory);
+        $item
+            ->setQuantity($stock)
+            ->setLowStockThreshold($values['threshold'] ?? null)
+            ->setOutOfStockPolicy(OutOfStockPolicy::Refuse->value)
+            ->save($this->getPropelConnection());
+
+        return $item;
+    }
+
+    private function sold(ProductSaleElements $item, float $quantity, string $status = OrderStatus::CODE_PAID): void
+    {
+        $order = $this->factory->order(null, ['statusCode' => $status]);
+        $order->setCreatedAt($this->today->modify('-10 days'))->save($this->getPropelConnection());
+        $this->factory->orderProduct($order, ['productSaleElementsId' => $item->getId(), 'quantity' => $quantity, 'lineType' => OrderProduct::LINE_TYPE_PRODUCT]);
+    }
+}

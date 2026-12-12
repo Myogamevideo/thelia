@@ -45,6 +45,7 @@ final class XmlDescriptorTest extends TestCase
         self::assertSame([], XmlDescriptor::loadingErrors(new \DOMDocument(), $this->workDir.'/good.xml'));
         self::assertSame(['it is not a readable file'], XmlDescriptor::loadingErrors(new \DOMDocument(), $this->workDir.'/gone.xml'));
         self::assertSame(['it is not a readable file'], XmlDescriptor::loadingErrors(new \DOMDocument(), $this->workDir));
+        self::assertSame(['it is not a readable file'], XmlDescriptor::loadingErrors(new \DOMDocument(), $this->workDir."/a\0.xml"));
 
         $notXml = XmlDescriptor::loadingErrors(new \DOMDocument(), $this->workDir.'/bad.xml');
         self::assertNotSame([], $notXml);
@@ -103,6 +104,7 @@ final class XmlDescriptorTest extends TestCase
             self::assertFalse(XmlDescriptor::read($this->workDir.'/empty.xml'));
             self::assertFalse(XmlDescriptor::read($this->workDir.'/gone.xml'));
             self::assertFalse(XmlDescriptor::read($this->workDir));
+            self::assertFalse(XmlDescriptor::read($this->workDir."/a\0.xml"));
 
             self::assertSame([], $warnings);
             self::assertSame([], libxml_get_errors());
@@ -139,10 +141,10 @@ final class XmlDescriptorTest extends TestCase
         self::assertSame('the descriptor could not be checked against a?.xsd', $refused[0]);
         self::assertStringContainsString('null bytes', $refused[1]);
 
-        // A schema that is gone: PHP says so, naming the file and never its folder.
+        // A schema that is gone: PHP says so, never naming its folder (PHP 8.6 no longer names the file either).
         $gone = XmlDescriptor::schemaErrors($conforming, $this->workDir.'/gone.xsd');
         self::assertSame('the descriptor could not be checked against gone.xsd', $gone[0]);
-        self::assertStringContainsString('gone.xsd', $gone[1]);
+        self::assertStringContainsString('No such file or directory', $gone[1]);
         self::assertStringNotContainsString($this->workDir, implode(' ', $gone));
     }
 

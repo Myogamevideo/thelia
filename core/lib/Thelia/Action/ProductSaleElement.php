@@ -43,6 +43,9 @@ use Thelia\Domain\Catalog\Quantity\QuantityRule;
 use Thelia\Domain\Catalog\Quantity\QuantityScale;
 use Thelia\Domain\Catalog\Stock\OutOfStockPolicy;
 use Thelia\Domain\Catalog\Stock\StockLevelAnnouncer;
+use Thelia\Domain\Purchasing\Exception\NoSupplierToOrderFromException;
+use Thelia\Domain\Purchasing\Supplier\OrderingSupplierResolver;
+use Thelia\Domain\Purchasing\SupplierOrder\RestockDateUpdater;
 use Thelia\Log\Tlog;
 use Thelia\Model\AttributeAvQuery;
 use Thelia\Model\AttributeCombination;
@@ -61,12 +64,15 @@ use Thelia\Model\ProductSaleElementsProductImageQuery;
 use Thelia\Model\ProductSaleElementsProductVideo;
 use Thelia\Model\ProductSaleElementsProductVideoQuery;
 use Thelia\Model\ProductSaleElementsQuery;
+use Thelia\Model\ProductSaleElementsSupplier;
+use Thelia\Model\ProductSaleElementsSupplierQuery;
 
 class ProductSaleElement extends BaseAction implements EventSubscriberInterface
 {
     public function __construct(
         protected EventDispatcherInterface $eventDispatcher,
         protected ?StockLevelAnnouncer $stockLevelAnnouncer = null,
+        protected ?RestockDateUpdater $restockDateUpdater = null,
     ) {
     }
 
@@ -147,7 +153,9 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
         $written = false;
 
         if ($event->hasOutOfStockPolicy()) {
-            $salesElement->setOutOfStockPolicy(OutOfStockPolicy::fromStored($event->getOutOfStockPolicy())->value);
+            $policy = OutOfStockPolicy::fromStored($event->getOutOfStockPolicy());
+            self::refuseOrderingWithoutSupplier($salesElement, $policy);
+            $salesElement->setOutOfStockPolicy($policy->value);
             $written = true;
         }
 
@@ -168,7 +176,31 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
             $written = true;
         }
 
+        if ($event->hasPurchasePrice()) {
+            self::refuseANegative('purchase price', $event->getPurchasePrice());
+            $salesElement->setPurchasePrice(null === $event->getPurchasePrice() ? null : (string) $event->getPurchasePrice());
+            $written = true;
+        }
+
         return $written;
+    }
+
+    /**
+     * A sale element ordered from its supplier at each sale needs a supplier to order from: active,
+     * and not set aside as no longer ordered from. A
+     * sale element that already has this mode keeps it: nothing is changed behind the merchant.
+     */
+    private static function refuseOrderingWithoutSupplier(ProductSaleElements $salesElement, OutOfStockPolicy $policy): void
+    {
+        if (OutOfStockPolicy::OrderFromSupplier !== $policy || OutOfStockPolicy::OrderFromSupplier->value === $salesElement->getOutOfStockPolicy()) {
+            return;
+        }
+
+        $id = $salesElement->isNew() ? null : (int) $salesElement->getId();
+
+        if (null === $id || null === (new OrderingSupplierResolver())->forSaleElement($id)) {
+            throw NoSupplierToOrderFromException::forSaleElement($id);
+        }
     }
 
     /**
@@ -264,6 +296,12 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
             $event->getQuantityRule()?->applyTo($salesElement);
 
             $salesElement->save();
+
+            // The date entered is kept apart by the model; the one shown is the nearest a sent
+            // supplier order expects, when there is one, and the policy decides whether to show one.
+            if ($event->hasRestockDate() || $event->hasOutOfStockPolicy()) {
+                $this->restockDateUpdater?->refresh([(int) $salesElement->getId()], $con);
+            }
 
             // Update/create price for current currency
             $productPrice = ProductPriceQuery::create()
@@ -506,6 +544,12 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
             // The default PSE, created at the same time as the clone product, is overwritten
             $clonedProductPSEId = $this->createClonePSE($event, $originalProductPSE, $currencyId);
 
+            // Before its sale mode: a clone ordered from its supplier at each sale needs its suppliers.
+            self::cloneSupplierLinks((int) $originalProductPSE->getId(), $clonedProductPSEId);
+            // The clone sells as the original does, even when its supplier was set aside since:
+            // a duplication never fails on a choice the merchant made earlier.
+            ProductSaleElementsQuery::create()->findPk($clonedProductPSEId)?->setOutOfStockPolicy($originalProductPSE->getOutOfStockPolicy())->save();
+
             $this->updateClonePSE($event, $clonedProductPSEId, $originalProductPSE, $key);
 
             // PSE associated images
@@ -643,6 +687,33 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
         }
     }
 
+    /**
+     * The clone is bought as the original is: the same suppliers, with their reference, price,
+     * pack, minimum, lead time, rank and the suppliers no longer ordered from.
+     */
+    private static function cloneSupplierLinks(int $originalProductSaleElementsId, int $clonedProductSaleElementsId): void
+    {
+        $links = ProductSaleElementsSupplierQuery::create()
+            ->filterByProductSaleElementsId($originalProductSaleElementsId)
+            ->orderById()
+            ->find();
+
+        foreach ($links as $link) {
+            (new ProductSaleElementsSupplier())
+                ->setProductSaleElementsId($clonedProductSaleElementsId)
+                ->setSupplierId((int) $link->getSupplierId())
+                ->setSupplierRef($link->getSupplierRef())
+                ->setPrice($link->getPrice())
+                ->setPackQuantity($link->getPackQuantity())
+                ->setMinimumQuantity($link->getMinimumQuantity())
+                ->setLeadTimeDays($link->getLeadTimeDays())
+                ->setIsMain((int) $link->getIsMain())
+                ->setDoNotReorder((int) $link->getDoNotReorder())
+                ->setPosition((int) $link->getPosition())
+                ->save();
+        }
+    }
+
     public function updateClonePSE(ProductCloneEvent $event, $clonedProductPSEId, ProductSaleElements $originalProductPSE, $key): void
     {
         $originalProductPSEPrice = ProductPriceQuery::create()
@@ -661,7 +732,9 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
             ->setIsdefault((bool) $originalProductPSE->getIsDefault())
             ->setFromDefaultCurrency(0)
             ->setWeight($originalProductPSE->getWeight() ?? 0.0)
-            ->setQuantity($originalProductPSE->getQuantity() ?? 0.0)
+            // A stock below zero is what the original owes its buyers, not the clone's: a clone
+            // ordered from its supplier at each sale would order it at its first sale.
+            ->setQuantity(max(0.0, (float) ($originalProductPSE->getQuantity() ?? 0.0)))
             ->setOnsale($originalProductPSE->getPromo() ?? 0)
             ->setIsnew($originalProductPSE->getNewness() ?? 0)
             ->setEanCode($this->cloneableGtin($originalProductPSE->getEanCode()))
@@ -669,7 +742,8 @@ class ProductSaleElement extends BaseAction implements EventSubscriberInterface
             ->setManufacturerBrandId($originalProductPSE->getManufacturerBrandId() ?? 0)
             ->setOutOfStockPolicy($originalProductPSE->getOutOfStockPolicy())
             ->setPreorderLimit($originalProductPSE->getPreorderLimit())
-            ->setRestockDate($originalProductPSE->getRestockDate())
+            // The date the merchant entered: the one the supplier orders of the original set is not the clone's.
+            ->setRestockDate($originalProductPSE->getEnteredRestockDate())
             ->setLowStockThreshold($originalProductPSE->getLowStockThreshold())
             // The clone is sold as the original is, and keeps a stock with its decimals.
             ->setQuantityRule(self::quantityRuleOf($originalProductPSE))

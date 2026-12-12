@@ -62,8 +62,10 @@ use Thelia\Controller\ControllerInterface;
 use Thelia\Core\Archiver\ArchiverInterface;
 use Thelia\Core\Bundle\TheliaBundle;
 use Thelia\Core\Cache\ConfigCacheService;
+use Thelia\Core\DependencyInjection\ApiPlatformDefaults;
 use Thelia\Core\DependencyInjection\Compiler\RegisterAiToolPass;
 use Thelia\Core\DependencyInjection\Compiler\RegisterAiUsagePass;
+use Thelia\Core\DependencyInjection\Compiler\RegisterOrderApprovalRulePass;
 use Thelia\Core\DependencyInjection\Loader\XmlFileLoader;
 use Thelia\Core\DependencyInjection\LoggingDefaults;
 use Thelia\Core\DependencyInjection\McpServerConfiguration;
@@ -95,6 +97,7 @@ use Thelia\Domain\Ai\Tool\Security\AiToolTokenAuthenticator;
 use Thelia\Domain\Checkout\Service\Step\CheckoutStepProviderInterface;
 use Thelia\Domain\Company\CompanyPermissionProviderInterface;
 use Thelia\Domain\Customer\Service\CustomerPersonalDataProviderInterface;
+use Thelia\Domain\OrderApproval\Rule\OrderApprovalRuleInterface;
 use Thelia\Domain\Promotion\Coupon\Type\CouponInterface;
 use Thelia\Domain\Taxation\TaxEngine\TaxTypeInterface;
 use Thelia\Form\FormInterface;
@@ -549,6 +552,10 @@ class TheliaKernel extends Kernel
 
         $this->loadModulesConfiguration($container, $activatedModules);
 
+        // Once every file and module has written its api_platform configuration, so that a
+        // project changing one extra property of the core keeps the others.
+        ApiPlatformDefaults::mergeFreeFormDefaults($container);
+
         // Last, so that nothing a module wrote about the `mcp` extension can place a server of its own in front
         // of the one the core serves behind its token firewall (McpServerPass refuses the other HTTP servers).
         McpServerConfiguration::applyTo($container);
@@ -718,6 +725,7 @@ class TheliaKernel extends Kernel
             CustomerPersonalDataProviderInterface::class => 'thelia.customer.personal_data_provider',
             CheckoutStepProviderInterface::class => 'thelia.checkout.step_provider',
             CompanyPermissionProviderInterface::class => 'thelia.company.permission_provider',
+            OrderApprovalRuleInterface::class => RegisterOrderApprovalRulePass::TAG,
 
             QueryCollectionExtensionInterface::class => 'thelia.api.propel.query_extension.collection',
             QueryItemExtensionInterface::class => 'thelia.api.propel.query_extension.item',

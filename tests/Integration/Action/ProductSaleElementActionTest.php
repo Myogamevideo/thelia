@@ -23,6 +23,8 @@ use Thelia\Core\Event\ProductSaleElement\ProductSaleElementToggleVisibilityEvent
 use Thelia\Core\Event\ProductSaleElement\ProductSaleElementUpdateEvent;
 use Thelia\Core\Event\TheliaEvents;
 use Thelia\Core\Event\UpdatePositionEvent;
+use Thelia\Domain\Catalog\Stock\OutOfStockPolicy;
+use Thelia\Domain\Purchasing\Exception\NoSupplierToOrderFromException;
 use Thelia\Model\AttributeCombinationQuery;
 use Thelia\Model\Currency;
 use Thelia\Model\Map\ProductSaleElementsTableMap;
@@ -30,6 +32,9 @@ use Thelia\Model\Product;
 use Thelia\Model\ProductDocument;
 use Thelia\Model\ProductPriceQuery;
 use Thelia\Model\ProductSaleElementsQuery;
+use Thelia\Model\ProductSaleElementsSupplier;
+use Thelia\Model\ProductSaleElementsSupplierQuery;
+use Thelia\Model\Supplier;
 use Thelia\Test\ActionIntegrationTestCase;
 use Thelia\Tests\Support\Stock\TestCallerTransaction;
 
@@ -475,6 +480,55 @@ final class ProductSaleElementActionTest extends ActionIntegrationTestCase
         self::assertSame(0, $clonedPse->getNewness());
     }
 
+    public function testACloneOrderedFromItsSupplierKeepsItsSuppliers(): void
+    {
+        $currency = $this->factory->currency();
+        $product = $this->factory->product($this->factory->category(), $this->factory->taxRule(), $currency);
+        $product->setLocale('en_US')->setTitle('Ordered at each sale')->save();
+        $pse = ProductSaleElementsQuery::create()->filterByProductId($product->getId())->findOne();
+        self::assertNotNull($pse);
+        $main = (new Supplier())->setName('Main')->setCurrencyId(Currency::getDefaultCurrency()->getId());
+        $main->save();
+        $retired = (new Supplier())->setName('Retired')->setCurrencyId(Currency::getDefaultCurrency()->getId());
+        $retired->save();
+        (new ProductSaleElementsSupplier())->setSupplierId($main->getId())->setProductSaleElementsId($pse->getId())
+            ->setSupplierRef('M-12')->setPrice('4.250000')->setPackQuantity(6.0)->setMinimumQuantity(12.0)->setLeadTimeDays(3)->setIsMain(1)->setPosition(1)->save();
+        (new ProductSaleElementsSupplier())->setSupplierId($retired->getId())->setProductSaleElementsId($pse->getId())->setDoNotReorder(1)->setPosition(2)->save();
+        $pse->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value)->save();
+
+        $event = new ProductCloneEvent($product->getRef().'-CLONE', 'en_US', $product);
+        $this->dispatch($event, TheliaEvents::PRODUCT_CLONE);
+
+        $clonedPse = ProductSaleElementsQuery::create()->filterByProductId($event->getClonedProduct()?->getId())->findOne();
+        self::assertNotNull($clonedPse);
+        self::assertSame(OutOfStockPolicy::OrderFromSupplier->value, $clonedPse->getOutOfStockPolicy(), 'The clone is sold as the original is.');
+
+        $links = ProductSaleElementsSupplierQuery::create()->filterByProductSaleElementsId($clonedPse->getId())->orderByPosition()->find();
+        self::assertCount(2, $links);
+        self::assertSame([$main->getId(), 'M-12', 4.25, 6.0, 12.0, 3, 1, 0], [$links[0]->getSupplierId(), $links[0]->getSupplierRef(), (float) $links[0]->getPrice(), $links[0]->getPackQuantity(), $links[0]->getMinimumQuantity(), $links[0]->getLeadTimeDays(), $links[0]->getIsMain(), $links[0]->getDoNotReorder()]);
+        self::assertSame([$retired->getId(), 0, 1], [$links[1]->getSupplierId(), $links[1]->getIsMain(), $links[1]->getDoNotReorder()]);
+    }
+
+    public function testACloneKeepsOrderingFromItsSupplierEvenWhenItWasSetAsideSince(): void
+    {
+        $product = $this->factory->product($this->factory->category(), $this->factory->taxRule(), $this->factory->currency());
+        $product->setLocale('en_US')->setTitle('Ordered at each sale')->save();
+        $pse = ProductSaleElementsQuery::create()->filterByProductId($product->getId())->findOne();
+        self::assertNotNull($pse);
+        $supplier = (new Supplier())->setName('Set aside later')->setCurrencyId(Currency::getDefaultCurrency()->getId());
+        $supplier->save();
+        (new ProductSaleElementsSupplier())->setSupplierId($supplier->getId())->setProductSaleElementsId($pse->getId())->setIsMain(1)->setPosition(1)->save();
+        $pse->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value)->save();
+        $supplier->setActive(0)->save();
+
+        $event = new ProductCloneEvent($product->getRef().'-CLONE', 'en_US', $product);
+        $this->dispatch($event, TheliaEvents::PRODUCT_CLONE);
+
+        $clonedPse = ProductSaleElementsQuery::create()->filterByProductId($event->getClonedProduct()?->getId())->findOne();
+        self::assertNotNull($clonedPse, 'The duplication never fails on a supplier set aside since.');
+        self::assertSame(OutOfStockPolicy::OrderFromSupplier->value, $clonedPse->getOutOfStockPolicy(), 'The clone is sold as the original is.');
+    }
+
     public function testUpdateWritesTheStockSettingsItCarries(): void
     {
         [$product, $pse, $currency] = $this->productWithASaleElement();
@@ -510,6 +564,101 @@ final class ProductSaleElementActionTest extends ActionIntegrationTestCase
         $reloaded = ProductSaleElementsQuery::create()->findPk($pse->getId());
         self::assertSame(4.0, $reloaded->getPreorderLimit());
         self::assertSame(3.0, $reloaded->getLowStockThreshold());
+    }
+
+    public function testOrderingFromTheSupplierIsRefusedOnASaleElementWithoutSupplier(): void
+    {
+        [$product, $pse, $currency] = $this->productWithASaleElement();
+        $pse->setOutOfStockPolicy(OutOfStockPolicy::Unlimited->value)->save();
+
+        try {
+            $this->dispatch($this->updateEventOf($product, $pse, $currency)->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+            self::fail('A sale element without supplier cannot be ordered from its supplier.');
+        } catch (NoSupplierToOrderFromException) {
+        }
+
+        self::assertSame(OutOfStockPolicy::Unlimited->value, ProductSaleElementsQuery::create()->findPk($pse->getId())->getOutOfStockPolicy());
+    }
+
+    public function testOrderingFromTheSupplierIsRefusedWhenNoLinkedSupplierIsStillOrderedFrom(): void
+    {
+        [$product, $pse, $currency] = $this->productWithASaleElement();
+        $inactive = (new Supplier())->setName('Inactive')->setCurrencyId(Currency::getDefaultCurrency()->getId())->setActive(0);
+        $inactive->save();
+        $setAside = (new Supplier())->setName('Set aside')->setCurrencyId(Currency::getDefaultCurrency()->getId());
+        $setAside->save();
+        (new ProductSaleElementsSupplier())->setSupplierId($inactive->getId())->setProductSaleElementsId($pse->getId())->setIsMain(1)->save();
+        (new ProductSaleElementsSupplier())->setSupplierId($setAside->getId())->setProductSaleElementsId($pse->getId())->setDoNotReorder(1)->save();
+
+        try {
+            $this->dispatch($this->updateEventOf($product, $pse, $currency)->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+            self::fail('An inactive supplier and one no longer ordered from are nobody to order from.');
+        } catch (NoSupplierToOrderFromException) {
+        }
+
+        self::assertNotSame(OutOfStockPolicy::OrderFromSupplier->value, ProductSaleElementsQuery::create()->findPk($pse->getId())->getOutOfStockPolicy());
+    }
+
+    public function testOrderingFromTheSupplierIsRefusedOnASaleElementBeingCreated(): void
+    {
+        $currency = $this->factory->currency();
+        $product = $this->factory->product($this->factory->category(), $this->factory->taxRule(), $currency);
+
+        $this->expectException(NoSupplierToOrderFromException::class);
+        $this->dispatch((new ProductSaleElementCreateEvent($product, [], $currency->getId()))->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value), TheliaEvents::PRODUCT_ADD_PRODUCT_SALE_ELEMENT);
+    }
+
+    public function testOrderingFromTheSupplierIsWrittenOnASaleElementWithASupplier(): void
+    {
+        [$product, $pse, $currency] = $this->productWithASaleElement();
+        $supplier = (new Supplier())->setName('Ordered at each sale')->setCurrencyId(Currency::getDefaultCurrency()->getId());
+        $supplier->save();
+        (new ProductSaleElementsSupplier())->setSupplierId($supplier->getId())->setProductSaleElementsId($pse->getId())->setIsMain(1)->save();
+
+        $this->dispatch($this->updateEventOf($product, $pse, $currency)->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+
+        self::assertSame(OutOfStockPolicy::OrderFromSupplier->value, ProductSaleElementsQuery::create()->findPk($pse->getId())->getOutOfStockPolicy());
+    }
+
+    public function testASaleElementOrderedFromItsSupplierKeepsItsModeWhenItLosesItsSupplier(): void
+    {
+        [$product, $pse, $currency] = $this->productWithASaleElement();
+        $pse->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value)->save();
+
+        $this->dispatch($this->updateEventOf($product, $pse, $currency)->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value)->setLowStockThreshold(2.0), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+
+        $reloaded = ProductSaleElementsQuery::create()->findPk($pse->getId());
+        self::assertSame(OutOfStockPolicy::OrderFromSupplier->value, $reloaded->getOutOfStockPolicy(), 'Nothing is changed behind the merchant.');
+        self::assertSame(2.0, $reloaded->getLowStockThreshold());
+    }
+
+    public function testUpdateWritesLeavesAndClearsThePurchasePrice(): void
+    {
+        [$product, $pse, $currency] = $this->productWithASaleElement();
+
+        $this->dispatch($this->updateEventOf($product, $pse, $currency)->setPurchasePrice(12.5), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+        self::assertEquals(12.5, ProductSaleElementsQuery::create()->findPk($pse->getId())->getPurchasePrice());
+
+        $this->dispatch($this->updateEventOf($product, $pse, $currency), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+        self::assertEquals(12.5, ProductSaleElementsQuery::create()->findPk($pse->getId())->getPurchasePrice(), 'An event that does not carry the price leaves it alone.');
+
+        $this->dispatch($this->updateEventOf($product, $pse, $currency)->setPurchasePrice(null), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+        self::assertNull(ProductSaleElementsQuery::create()->findPk($pse->getId())->getPurchasePrice(), 'Null is not entered, not a cost of zero.');
+    }
+
+    public function testUpdateRefusesANegativePurchasePrice(): void
+    {
+        [$product, $pse, $currency] = $this->productWithASaleElement();
+        $pse->setPurchasePrice('4')->save();
+
+        try {
+            $this->dispatch($this->updateEventOf($product, $pse, $currency)->setPurchasePrice(-1.0), TheliaEvents::PRODUCT_UPDATE_PRODUCT_SALE_ELEMENT);
+            self::fail('A negative purchase price is refused.');
+        } catch (\InvalidArgumentException $refusal) {
+            self::assertStringContainsString('purchase price', $refusal->getMessage());
+        }
+
+        self::assertEquals(4.0, ProductSaleElementsQuery::create()->findPk($pse->getId())->getPurchasePrice());
     }
 
     public function testUpdateTellsTheListenersWhenTheStockChanges(): void
@@ -625,6 +774,30 @@ final class ProductSaleElementActionTest extends ActionIntegrationTestCase
             self::assertSame(6.0, $cloned->getPreorderLimit());
             self::assertSame('2027-05-06', $cloned->getRestockDate()->format('Y-m-d'));
             self::assertSame(2.0, $cloned->getLowStockThreshold());
+        }
+    }
+
+    /**
+     * A stock below zero is what the original owes its buyers (sold beyond its stock, or sold
+     * and ordered from its supplier): the clone has sold nothing, so it starts at zero instead
+     * of ordering at its first sale what the original lacks.
+     */
+    public function testACloneTakesTheStockOfTheOriginalButNeverItsDebt(): void
+    {
+        foreach ([[-3.0, 0.0], [4.0, 4.0]] as [$originalStock, $expectedStock]) {
+            $product = $this->factory->product($this->factory->category(), $this->factory->taxRule(), $this->factory->currency());
+            $product->setLocale('en_US')->setTitle('Cloneable product')->save();
+            $pse = ProductSaleElementsQuery::create()->filterByProductId($product->getId())->findOne();
+            self::assertNotNull($pse);
+            $pse->setQuantity($originalStock)->setOutOfStockPolicy(OutOfStockPolicy::OrderFromSupplier->value)->save();
+
+            $event = new ProductCloneEvent($product->getRef().'-CLONE', 'en_US', $product);
+            $this->dispatch($event, TheliaEvents::PRODUCT_CLONE);
+
+            $clonedPse = ProductSaleElementsQuery::create()->filterByProductId($event->getClonedProduct()?->getId())->findOne();
+            self::assertNotNull($clonedPse);
+            self::assertSame($expectedStock, (float) $clonedPse->getQuantity(), 'Stock of the original: '.$originalStock);
+            self::assertSame($originalStock, (float) ProductSaleElementsQuery::create()->findPk($pse->getId())?->getQuantity(), 'The original keeps its own stock.');
         }
     }
 

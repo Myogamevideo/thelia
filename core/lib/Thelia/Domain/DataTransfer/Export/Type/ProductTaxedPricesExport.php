@@ -17,6 +17,7 @@ namespace Thelia\Domain\DataTransfer\Export\Type;
 use Propel\Runtime\ActiveQuery\ModelCriteria;
 use Propel\Runtime\Propel;
 use Thelia\Domain\DataTransfer\Export\JsonFileAbstractExport;
+use Thelia\Domain\DataTransfer\Export\PurchasePriceScopedExportInterface;
 use Thelia\Domain\DataTransfer\Export\SpreadsheetFormulaGuard;
 use Thelia\Domain\Taxation\TaxEngine\TaxCalculatorInterface;
 use Thelia\Domain\Taxation\TaxEngine\TaxCalculatorResolverTrait;
@@ -30,7 +31,7 @@ use Thelia\Model\TaxRuleQuery;
  * @author Jérôme Billiras <jbilliras@openstudio.fr>
  * @author Florian Bernard <fbernard@openstudio.fr>
  */
-class ProductTaxedPricesExport extends JsonFileAbstractExport
+class ProductTaxedPricesExport extends JsonFileAbstractExport implements PurchasePriceScopedExportInterface
 {
     use TaxCalculatorResolverTrait;
 
@@ -52,6 +53,7 @@ class ProductTaxedPricesExport extends JsonFileAbstractExport
         'product_sale_elements_mpn' => 'mpn',
         'product_price_price' => 'price',
         'product_price_promo_price' => 'promo_price',
+        'product_sale_elements_purchase_price' => 'purchase_price',
         'currency_code' => 'currency',
         'product_sale_elements_promo' => 'promo',
         'tax_rule_i18n_id' => 'tax_id',
@@ -64,6 +66,27 @@ class ProductTaxedPricesExport extends JsonFileAbstractExport
             parent::beforeSerialize($data),
             ['product_sale_elements_ean_code', 'product_sale_elements_mpn'],
         );
+    }
+
+    private bool $purchasePrices = false;
+
+    public function allowPurchasePrices(bool $allowed): void
+    {
+        $this->purchasePrices = $allowed;
+    }
+
+    /**
+     * The purchase price column is not in the file of an administrator without the right on the purchase prices.
+     */
+    public function applyOrderAndAliases(array $data): array
+    {
+        $line = parent::applyOrderAndAliases($data);
+
+        if (!$this->purchasePrices) {
+            unset($line[$this->orderAndAliases['product_sale_elements_purchase_price']]);
+        }
+
+        return $line;
     }
 
     protected function getData(): array|string|ModelCriteria
@@ -81,6 +104,7 @@ class ProductTaxedPricesExport extends JsonFileAbstractExport
                         product_sale_elements.mpn as "product_sale_elements_mpn",
                         product_price.price as "product_price_price",
                         product_price.promo_price as "product_price_promo_price",
+                        product_sale_elements.purchase_price as "product_sale_elements_purchase_price",
                         currency.code as "currency_code",
                         product_sale_elements.promo as "product_sale_elements_promo",
                         tax_rule_i18n.id as "tax_rule_i18n_id",

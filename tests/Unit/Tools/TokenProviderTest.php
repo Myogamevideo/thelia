@@ -67,7 +67,18 @@ final class TokenProviderTest extends TestCase
         self::assertSame([], $this->deprecations);
     }
 
-    public function testATokenInTheUrlIsStillAcceptedButDeprecated(): void
+    public function testATokenInTheUrlIsRefusedByDefault(): void
+    {
+        $request = $this->requestWithSession(query: ['_token' => self::TOKEN]);
+        $stack = new RequestStack();
+        $stack->push($request);
+
+        $this->expectException(TokenAuthenticationException::class);
+
+        (new TokenProvider($stack, $this->createStub(TranslatorInterface::class), self::SESSION_KEY))->checkRequestToken($request);
+    }
+
+    public function testATokenInTheUrlIsAcceptedButDeprecatedWhenTheShopStillAllowsIt(): void
     {
         $request = $this->requestWithSession(query: ['_token' => self::TOKEN]);
 
@@ -76,7 +87,7 @@ final class TokenProviderTest extends TestCase
         self::assertStringContainsString('query string', $this->deprecations[0]);
     }
 
-    public function testAValueACallerReadFromTheUrlIsDeprecatedToo(): void
+    public function testAValueACallerReadFromTheUrlIsDeprecatedTooWhenTheShopStillAllowsIt(): void
     {
         // The Twig back office and many modules read `_token` themselves and pass the string.
         $request = $this->requestWithSession(query: ['_token' => self::TOKEN]);
@@ -163,6 +174,41 @@ final class TokenProviderTest extends TestCase
         self::assertTrue($provider->checkToken(self::TOKEN));
     }
 
+    public function testAProviderBuiltBeforeTheRequestReusesTheSessionTokenRatherThanDrawingAnother(): void
+    {
+        // The container builds the provider before the first request: a page rendered afterwards
+        // must not revoke the token the forms already open in another tab carry.
+        $stack = new RequestStack();
+        $provider = new TokenProvider($stack, $this->createStub(TranslatorInterface::class), self::SESSION_KEY);
+        $request = $this->requestWithSession();
+        $stack->push($request);
+
+        self::assertSame(self::TOKEN, $provider->assignToken());
+        self::assertSame(self::TOKEN, $request->getSession()->get(self::SESSION_KEY));
+    }
+
+    public function testOneTokenHoldsForEveryPageOfASessionAndNotForAnotherSession(): void
+    {
+        $stack = new RequestStack();
+        $provider = new TokenProvider($stack, $this->createStub(TranslatorInterface::class), self::SESSION_KEY);
+        $session = new Session(new MockArraySessionStorage());
+
+        $stack->push($this->requestOf($session));
+        $firstPage = $provider->assignToken();
+        $stack->pop();
+
+        $stack->push($this->requestOf($session));
+        self::assertSame($firstPage, $provider->assignToken(), 'A second page of the same session keeps the token of the first.');
+        self::assertTrue($provider->checkToken((string) $firstPage));
+        $stack->pop();
+
+        $otherSession = new Session(new MockArraySessionStorage());
+        $stack->push($this->requestOf($otherSession));
+        $otherToken = $provider->assignToken();
+        self::assertNotSame($firstPage, $otherToken, 'Another session never gets the token of the previous one.');
+        self::assertSame($otherToken, $otherSession->get(self::SESSION_KEY));
+    }
+
     public function testWithoutAnyRequestATokenIsStillAssignedAndChecked(): void
     {
         $provider = new TokenProvider(new RequestStack(), $this->createStub(TranslatorInterface::class), self::SESSION_KEY);
@@ -186,6 +232,14 @@ final class TokenProviderTest extends TestCase
         $stack->push($request);
 
         return new TokenProvider($stack, $this->createStub(TranslatorInterface::class), self::SESSION_KEY, $acceptTokenInQueryString);
+    }
+
+    private function requestOf(Session $session): Request
+    {
+        $request = new Request();
+        $request->setSession($session);
+
+        return $request;
     }
 
     /**

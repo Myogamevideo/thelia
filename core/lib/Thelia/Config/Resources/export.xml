@@ -65,6 +65,17 @@
             </export_descriptive>
         </export>
 
+        <export id="thelia.export.supplier_links" class="Thelia\Domain\DataTransfer\Export\Type\SupplierLinksExport" category_id="thelia.export.products">
+            <export_descriptive locale="fr_FR">
+                <title>Références et prix fournisseurs</title>
+                <description>Exporter, pour chaque déclinaison, ses fournisseurs avec leur référence, leur prix d'achat, leur conditionnement et leur délai. Le fichier se réimporte pour mettre à jour un tarif. Réservé aux administrateurs qui voient les prix d'achat.</description>
+            </export_descriptive>
+            <export_descriptive locale="en_US">
+                <title>Supplier references and prices</title>
+                <description>Export, for each product sale element, its suppliers with their reference, purchase price, pack and lead time. The file imports back to update a price list. Only for administrators who can see the purchase prices.</description>
+            </export_descriptive>
+        </export>
+
         <export id="thelia.export.taxed_prices" class="Thelia\Domain\DataTransfer\Export\Type\ProductTaxedPricesExport" category_id="thelia.export.products">
             <export_descriptive locale="fr_FR">
                 <title>Prix des produits TTC</title>
@@ -287,6 +298,51 @@
             </export_descriptive>
         </export>
 
+        <export id="thelia.export.stock_valuation" class="Thelia\Domain\DataTransfer\Export\Type\StockValuationExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Stock valuation</title>
+                <description>
+                    The combinations in stock, biggest value first, with the quantity, the cost when it is known (the purchase price, else the price of the main supplier), the selling price excl. tax, and the value at the cost when it is known and at the selling price otherwise (not an accounting value). A combination with no stock and a virtual product are left out.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Valorisation du stock</title>
+                <description>
+                    Les déclinaisons en stock, plus grosse valeur en tête, avec la quantité, le coût quand il est connu (le prix d'achat, sinon le prix du fournisseur principal), le prix de vente hors taxes, et la valeur au coût quand il est connu, au prix de vente sinon (ce n'est pas une valeur comptable). Une déclinaison sans stock et un produit virtuel n'y figurent pas.
+                </description>
+            </export_descriptive>
+        </export>
+
+        <export id="thelia.export.stock_rotation" class="Thelia\Domain\DataTransfer\Export\Type\StockRotationExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Stock rotation</title>
+                <description>
+                    The rotation of every combination over the period, slowest first, with the quantity in stock, the quantity sold and the rotation. The average stock is an estimate: the stock now plus half of what sold since. Without a period, from the first order until today.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Rotation du stock</title>
+                <description>
+                    La rotation de chaque déclinaison sur la période, la plus lente en tête, avec la quantité en stock, la quantité vendue et la rotation. Le stock moyen est une estimation : le stock actuel plus la moitié de ce qui s'est vendu depuis. Sans période, depuis la première commande jusqu'à aujourd'hui.
+                </description>
+            </export_descriptive>
+        </export>
+
+        <export id="thelia.export.dormant_stock" class="Thelia\Domain\DataTransfer\Export\Type\DormantStockExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Dormant stock</title>
+                <description>
+                    The combinations without a sale in the last N days, biggest stock first, with the quantity, the cost when it is known, the selling price excl. tax and the value at the cost when it is known and at the selling price otherwise. N is the "days" filter (1 to 3650), 180 without it; no period applies.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Stock dormant</title>
+                <description>
+                    Les déclinaisons sans vente depuis N jours, plus gros stock en tête, avec la quantité, le coût quand il est connu, le prix de vente hors taxes et la valeur au coût quand il est connu, au prix de vente sinon. N est le filtre « days » (1 à 3650), 180 sans lui ; aucune période ne s'applique.
+                </description>
+            </export_descriptive>
+        </export>
+
         <export id="thelia.export.sales_by_customer" class="Thelia\Domain\DataTransfer\Export\Type\SalesByCustomerExport" category_id="thelia.export.reports">
             <export_descriptive locale="en_US">
                 <title>Sales by customer</title>
@@ -453,6 +509,62 @@
                 <title>Segments de clients, commandes payées</title>
                 <description>
                     Chaque client ayant commandé jusqu'à la fin de la période, dans un seul segment : nouveaux (première commande dans la période), récurrents (une commande dans la période et une avant), et parmi les clients sans commande dans la période, les dormants (sans commande depuis le nombre de jours du réglage customer_dormant_after_days à la fin de la période) et les autres, pas encore dormants, avec leur chiffre d'affaires de la période et depuis leur première commande, et leurs parts. Commandes payées seulement (payées, en traitement ou expédiées), les annulées et les remboursées laissées de côté. Sans période, depuis la première commande jusqu'à aujourd'hui.
+                </description>
+            </export_descriptive>
+        </export>
+        <export id="thelia.export.margin_by_product" class="Thelia\Domain\DataTransfer\Export\Type\MarginByProductExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Margin by product</title>
+                <description>
+                    Margin excluding taxes of every order created in the period, by product: revenue net of discounts and refunds, cost frozen when the order was placed, margin, markup rate and coefficient. The lines without a known cost are left out of the margin and their revenue is shown apart. Only the paid orders count (paid, processing or sent), and shipping costs are left out. Only for administrators who can see the purchase prices and margins. Without a period, from the first order until today.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Marge par produit</title>
+                <description>
+                    Marge hors taxes de toutes les commandes créées dans la période, par produit : chiffre d'affaires net des remises et des remboursements, coût retenu à la commande, marge, taux de marque et coefficient. Les lignes sans coût connu sont exclues de la marge et leur chiffre d'affaires est montré à part. Seules les commandes payées comptent (payées, en traitement ou expédiées) et les frais de port sont exclus. Réservé aux administrateurs qui voient les prix d'achat et les marges. Sans période, depuis la première commande jusqu'à aujourd'hui.
+                </description>
+            </export_descriptive>
+        </export>
+        <export id="thelia.export.margin_by_category" class="Thelia\Domain\DataTransfer\Export\Type\MarginByCategoryExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Margin by category</title>
+                <description>
+                    Margin excluding taxes of every order created in the period, by the default category of the product: revenue net of discounts and refunds, cost frozen when the order was placed, margin, markup rate and coefficient. The lines without a known cost are left out of the margin and their revenue is shown apart. Only the paid orders count (paid, processing or sent), and shipping costs are left out. Only for administrators who can see the purchase prices and margins. Without a period, from the first order until today.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Marge par catégorie</title>
+                <description>
+                    Marge hors taxes de toutes les commandes créées dans la période, par catégorie par défaut du produit : chiffre d'affaires net des remises et des remboursements, coût retenu à la commande, marge, taux de marque et coefficient. Les lignes sans coût connu sont exclues de la marge et leur chiffre d'affaires est montré à part. Seules les commandes payées comptent (payées, en traitement ou expédiées) et les frais de port sont exclus. Réservé aux administrateurs qui voient les prix d'achat et les marges. Sans période, depuis la première commande jusqu'à aujourd'hui.
+                </description>
+            </export_descriptive>
+        </export>
+        <export id="thelia.export.margin_by_supplier" class="Thelia\Domain\DataTransfer\Export\Type\MarginBySupplierExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Margin by supplier</title>
+                <description>
+                    Margin excluding taxes of every order created in the period, by the main supplier of the combination: revenue net of discounts and refunds, cost frozen when the order was placed, margin, markup rate and coefficient. The lines without a known cost are left out of the margin and their revenue is shown apart. Only the paid orders count (paid, processing or sent), and shipping costs are left out. Only for administrators who can see the purchase prices and margins. Without a period, from the first order until today.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Marge par fournisseur</title>
+                <description>
+                    Marge hors taxes de toutes les commandes créées dans la période, par fournisseur principal de la déclinaison : chiffre d'affaires net des remises et des remboursements, coût retenu à la commande, marge, taux de marque et coefficient. Les lignes sans coût connu sont exclues de la marge et leur chiffre d'affaires est montré à part. Seules les commandes payées comptent (payées, en traitement ou expédiées) et les frais de port sont exclus. Réservé aux administrateurs qui voient les prix d'achat et les marges. Sans période, depuis la première commande jusqu'à aujourd'hui.
+                </description>
+            </export_descriptive>
+        </export>
+        <export id="thelia.export.overstock" class="Thelia\Domain\DataTransfer\Export\Type\OverstockExport" category_id="thelia.export.reports">
+            <export_descriptive locale="en_US">
+                <title>Overstock</title>
+                <description>
+                    The items whose stock, plus what the supplier orders already sent still expect, covers more days of forecast sales than the days allowed (180 by default): days of coverage, quantity beyond the days allowed, value of that surplus at the reference cost (empty when the cost is unknown) and the supplier orders in progress. The items with no forecast sales are not listed. The unit cost and the value are written only for administrators who can see the purchase prices and margins. No period: the report is about the stock of today.
+                </description>
+            </export_descriptive>
+            <export_descriptive locale="fr_FR">
+                <title>Surstock</title>
+                <description>
+                    Les articles dont le stock, plus ce que les commandes fournisseur déjà envoyées attendent encore, couvre plus de jours de ventes prévues que la durée autorisée (180 par défaut) : jours de couverture, quantité au-delà de la durée, valeur de ce surplus au coût de référence (vide quand le coût est inconnu) et commandes fournisseur en cours. Les articles sans vente prévue n'y figurent pas. Le coût unitaire et la valeur ne sont écrits que pour les administrateurs qui voient les prix d'achat et les marges. Sans période : le rapport porte sur le stock du jour.
                 </description>
             </export_descriptive>
         </export>

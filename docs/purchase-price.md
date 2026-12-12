@@ -1,0 +1,26 @@
+# Purchase price of a sale element
+
+A combination (`product_sale_elements`) carries its unit cost in `purchase_price`.
+
+| Aspect | Rule |
+|---|---|
+| Column | `DECIMAL(16,6)`, nullable. Added by `setup/update/sql/3.5.0.sql` only when missing, so the script can be replayed. No existing row is rewritten. |
+| Empty | Null means not entered. It is never a cost of zero: a report must tell a combination without a cost from one that costs nothing. |
+| Currency | The currency of the shop accounts. The column holds one figure per combination, not one per currency. |
+| Value | The current cost only, without history. An order line freezes the cost it had when the order was placed (`order_product.unit_cost`). |
+| Front | Never exposed. The property `purchasePrice` of the `ProductSaleElements` API resource is in the admin groups only. |
+| Right | `admin.purchase-price` (`PurchasePriceVoter`). An administrator without it neither reads nor writes `purchasePrice` in the admin API: the property is left out of the answer, and a `PUT` or `PATCH` of a combination that sends it is refused with a 403, nothing written. |
+
+## Reading it
+
+`Thelia\Domain\Purchasing\Cost\ReferenceCostProvider` gives the reference cost of a combination: its purchase price, else the price of its main supplier converted to the default currency, else unknown (null, never zero). The margins, the replenishment and the stock reports read the cost there; `ReferenceCostProvider::sqlExpression()` is the same cost for a query that sorts or sums it.
+
+## Writing it
+
+- Admin API: `purchasePrice` on the combination, zero or more, null to clear.
+- Event: `ProductSaleElementUpdateEvent::setPurchasePrice()`. An event that does not call it leaves the stored value alone, so a caller that does not know the field never wipes it; `null` clears it; a negative value throws `\InvalidArgumentException`.
+- Reception of a supplier order: unless told not to (`updatePurchasePrice`), each combination received takes the unit price of its line, converted to the default currency at the rate of the day.
+
+## Exports
+
+`ProductPricesExport` and `ProductTaxedPricesExport` carry a `purchase_price` column, empty when not entered. The exports stay under the `admin.export` right; the column is left out of the file of an administrator without `admin.purchase-price`, and of a report sent by e-mail (the exports implement `PurchasePriceScopedExportInterface`, told by the `$purchasePrices` argument of `ExportHandler::export()`; an export nobody told leaves the column out). From the console, the column is there.

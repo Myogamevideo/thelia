@@ -226,6 +226,19 @@ final class TheliaEvents
 
     // -- END CREDIT EVENTS ---------------------------------------------------------
 
+    // -- ORDER APPROVAL EVENTS -----------------------------------------------
+
+    /** Sent once the cart of a buyer is frozen in an approval request, after its transaction ({@see \Thelia\Domain\OrderApproval\Event\OrderApprovalRequestEvent}). */
+    public const ORDER_APPROVAL_CREATE = 'action.order_approval.create';
+
+    /** Sent once an approver, or an administrator in their place, accepted or rejected a request, on the same terms. */
+    public const ORDER_APPROVAL_DECIDE = 'action.order_approval.decide';
+
+    /** Sent once a request expired, or was closed by the shop, on the same terms. */
+    public const ORDER_APPROVAL_CLOSE = 'action.order_approval.close';
+
+    // -- END ORDER APPROVAL EVENTS ---------------------------------------------------
+
     // -- FOLDER EVENTS -----------------------------------------------
 
     public const FOLDER_CREATE = 'action.createFolder';
@@ -975,4 +988,22 @@ final class TheliaEvents
     public const SEARCH_TERM_REDIRECT_TOGGLE = 'action.search.term_redirect.toggle';
 
     // -- END SEARCH DICTIONARY EVENTS ------------------------------------------
+
+    // -- QUOTE EVENTS -------------------------------------------------------
+
+    public const QUOTE_REQUESTED = 'action.quote.requested';
+    public const QUOTE_CREATED = 'action.quote.created';
+    public const QUOTE_DRAFT_SAVED = 'action.quote.draft_saved';
+    public const QUOTE_DUPLICATED = 'action.quote.duplicated';
+    public const QUOTE_DELETED = 'action.quote.deleted';
+    public const QUOTE_SENT = 'action.quote.sent';
+    public const QUOTE_COUNTERED = 'action.quote.countered';
+    public const QUOTE_ACCEPTED = 'action.quote.accepted';
+    public const QUOTE_REJECTED = 'action.quote.rejected';
+    public const QUOTE_EXTENDED = 'action.quote.extended';
+    public const QUOTE_REMINDED = 'action.quote.reminded';
+    public const QUOTE_EXPIRED = 'action.quote.expired';
+    public const QUOTE_ORDERED = 'action.quote.ordered';
+
+    // -- END QUOTE EVENTS ---------------------------------------------------
 }

@@ -210,10 +210,14 @@ use Thelia\Api\State\Provider\CheckoutValidationProvider;
                         description: 'The order, and what is left for the front to do. On a retry (`alreadyPlaced: true`), what is left is to read the state of the order: no payment action is produced a second time.',
                         content: new \ArrayObject(['application/json' => ['example' => self::PLACEMENT_EXAMPLE]]),
                     ),
+                    '202' => new OpenApiResponse(
+                        description: 'No order was placed: the company of the buyer sends it to an approver. The cart is frozen in an approval request and emptied; nothing was charged. The body names the request (`approvalRequestId`), its `status` (`pending`), when it expires (`expiresAt`) and a `message` for the buyer. Once accepted, the buyer is mailed a signed link that rebuilds the cart at the frozen prices.',
+                        content: new \ArrayObject(['application/json' => ['example' => ['approvalRequestId' => 12, 'status' => 'pending', 'expiresAt' => '2026-12-08T10:00:00+01:00', 'message' => 'Your order has been sent to an approver of your company. You will receive an e-mail once it is decided.']]]),
+                    ),
                     '403' => new OpenApiResponse(description: 'The shop no longer allows this cart to be ordered without an account.'),
                     '404' => new OpenApiResponse(description: 'No such cart — the same answer for a cart of another account.'),
                     '409' => new OpenApiResponse(
-                        description: 'Another request is placing this very cart, or the shop no longer holds what the cart asks for — the message names the product. Or the price of lines moved since the cart was filled: the lines are priced again and the body is the one GET .../validation answers with, a `cart-prices-changed` violation whose `details.cartItemIds` lists the lines. All are worth retrying; nothing else that goes wrong while placing is answered with a 409.',
+                        description: 'Another request is placing this very cart, or the shop no longer holds what the cart asks for — the message names the product. Or the price of lines moved since the cart was filled: the lines are priced again and the body is the one GET .../validation answers with, a `cart-prices-changed` violation whose `details.cartItemIds` lists the lines. Or the delivery a coupon offered is no longer free (the coupon expired): the postage is quoted again and the body holds a `cart-postage-changed` violation. All are worth retrying; nothing else that goes wrong while placing is answered with a 409.',
                         content: new \ArrayObject(['application/json' => ['example' => self::PRICES_CHANGED_EXAMPLE]]),
                     ),
                     '422' => new OpenApiResponse(

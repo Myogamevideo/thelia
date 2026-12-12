@@ -26,13 +26,18 @@ use Thelia\Core\HttpFoundation\Session\Session;
 use Thelia\Core\Security\SecurityContext;
 use Thelia\Core\Translation\Translator;
 use Thelia\Domain\Cart\Exception\CartLineUnavailableException;
+use Thelia\Domain\Cart\Exception\CartPostageChangedException;
 use Thelia\Domain\Cart\Exception\CartPricesChangedException;
 use Thelia\Domain\Cart\Service\CartGuard;
+use Thelia\Domain\Cart\Service\CartPostageGuard;
 use Thelia\Domain\Cart\Service\CartPriceGuard;
 use Thelia\Domain\Checkout\DTO\OrderPaymentOutcome;
 use Thelia\Domain\Checkout\DTO\OrderPaymentRequest;
 use Thelia\Domain\Checkout\Exception\GuestCheckoutNotAllowedException;
 use Thelia\Domain\Checkout\Exception\InvalidPaymentException;
+use Thelia\Domain\Checkout\Exception\OrderApprovalRequestedException;
+use Thelia\Domain\Checkout\Exception\QuoteDeliveryImposedException;
+use Thelia\Domain\Checkout\Exception\QuoteRequiredException;
 use Thelia\Domain\Customer\Service\CustomerGroupPaymentPolicy;
 use Thelia\Domain\Module\Payment\PaymentCartContext;
 use Thelia\Domain\Order\Exception\CartAlreadyOrderedException;
@@ -40,12 +45,16 @@ use Thelia\Domain\Order\OrderFacade;
 use Thelia\Domain\Order\Service\GuestOrderAccessLimiter;
 use Thelia\Domain\Order\Service\GuestOrderAccessService;
 use Thelia\Domain\Order\Service\OrderFingerprint;
+use Thelia\Domain\OrderApproval\Service\OrderApprovalGate;
 use Thelia\Domain\Payment\DTO\PaymentComposition;
 use Thelia\Domain\Payment\Exception\PaymentCompositionRefusedException;
 use Thelia\Domain\Payment\Exception\StoredMethodPaymentRateLimitedException;
 use Thelia\Domain\Payment\OrderPaymentComposer;
 use Thelia\Domain\Payment\Service\OrderPaymentPartSettlement;
 use Thelia\Domain\Payment\StoredPaymentMethodPayment;
+use Thelia\Domain\Quote\Cart\QuoteCartDeliveryGuard;
+use Thelia\Domain\Quote\Cart\QuoteCartGuard;
+use Thelia\Domain\Quote\Cart\QuoteOrderSlot;
 use Thelia\Domain\Subscription\SubscriptionCartGuard;
 use Thelia\Exception\TheliaProcessException;
 use Thelia\Model\Cart;
@@ -77,10 +86,16 @@ readonly class CheckoutPaymentService
         private RequestStack $requestStack,
         private CartGuard $cartGuard,
         private ?SubscriptionCartGuard $subscriptionCartGuard = null,
+        private ?QuoteCartGuard $quoteCartGuard = null,
+        private ?QuoteOrderSlot $quoteOrderSlot = null,
+        private ?QuoteCartDeliveryGuard $quoteDeliveryGuard = null,
+        private ?CartPostageGuard $cartPostageGuard = null,
+        private ?OrderApprovalGate $approvalGate = null,
     ) {
     }
 
     /**
+     * @throws CartPostageChangedException             when the free delivery a coupon offered is gone: the postage is quoted again, nothing else is written, and the same call goes through next
      * @throws GuestCheckoutNotAllowedException        when the shop stopped allowing this cart to be ordered without an account
      * @throws StoredMethodPaymentRateLimitedException when the customer already paid with a stored method too often this hour
      * @throws \Exception
@@ -113,17 +128,32 @@ readonly class CheckoutPaymentService
      *
      * @throws GuestCheckoutNotAllowedException        when the shop stopped allowing this cart to be ordered without an account, or the cart holds a subscription
      * @throws CartLineUnavailableException            when the cart holds a product the buyer no longer sees (a restriction written since, a sign-in as a customer of another group)
+     * @throws CartPostageChangedException             when the free delivery a coupon offered is gone: the postage is quoted again, nothing else is written, and the same call goes through next
      * @throws CartPricesChangedException              when a line of the cart is no longer at the price its buyer is owed: the lines are priced again, nothing else is written, and the same call goes through next
      * @throws InvalidPaymentException                 when an unpaid order is presented again to a payment module its customer's group is now shut out of, or a subscription is paid with a module that cannot charge its installments
      * @throws StoredMethodPaymentRateLimitedException when the customer already paid with a stored method too often this hour
      * @throws PaymentCompositionRefusedException      when the instant payment means of the cart and the payment module chosen cannot make up one payment
      * @throws CartAlreadyOrderedException             when this very cart was turned into an order by another request
+     * @throws QuoteRequiredException                  when the shop only sells through quotes and this cart is no quote
+     * @throws QuoteDeliveryImposedException           when the cart of a quote ships with another carrier or to another address than its quote
+     * @throws OrderApprovalRequestedException         when the company of the buyer sends the order to an approver: the cart is frozen in the request and emptied, nothing is placed
      * @throws TheliaProcessException                  when nothing answered ORDER_PAY with an order
      * @throws \Exception
      */
     public function payAndReturnOutcome(OrderPaymentRequest $request): OrderPaymentOutcome
     {
         $cart = $request->cart;
+
+        // A shop that only sells through quotes places no ordinary cart, whatever the path to here.
+        $this->quoteCartGuard?->refuseAnOrdinaryCartWhenQuotesAreRequired($cart);
+
+        // The cart of a quote ships the way the quote says, whatever carrier the caller names and
+        // whatever address the cart was left with.
+        $this->quoteDeliveryGuard?->refuseAnotherDelivery(
+            $cart,
+            $request->deliveryModuleId,
+            $cart->getCartAddressRelatedByAddressDeliveryId()?->getAddressId(),
+        );
 
         $this->refuseAGuestTheShopNoLongerAllows($cart);
 
@@ -134,6 +164,10 @@ readonly class CheckoutPaymentService
         // The tunnel refuses a line the catalog hides from the buyer, but this method is also
         // called by those who pay without validating first: the order is never written for one.
         $this->cartGuard->checkLinesAreAvailable($cart);
+
+        // A cart rebuilt from an accepted approval request keeps its frozen prices only while it
+        // holds what was approved: one the buyer changed since is priced again below, like any other.
+        $this->approvalGate?->releaseAChangedCart($cart);
 
         // First of everything that reads an amount: the coupon, the postage the cart carries,
         // the fingerprint, the parts of a split payment and the order itself all start from
@@ -146,6 +180,10 @@ readonly class CheckoutPaymentService
             $this->cartPriceGuard->buyerOf($cart, $this->securityContext->getCustomerUser()),
         );
 
+        // The delivery a coupon offered and that expired since is not free any more: the postage is
+        // quoted again and the buyer told, before the fingerprint and the order read it.
+        $this->cartPostageGuard?->settleOrRefuse($cart);
+
         // Read once, here, because the fingerprint says what the order is paid with, and
         // refused here, before the unpaid order of the cart is looked at, let alone cancelled:
         // a composition the core refuses leaves the buyer with the order they had.
@@ -157,6 +195,12 @@ readonly class CheckoutPaymentService
             return $this->payAgain($unpaidOrder, $cart);
         }
 
+        // The company of the buyer may want an approver to see this order first: the cart, priced
+        // above, is then frozen in an approval request and emptied, and nothing is placed or charged.
+        // Asked after the payment retry above, whose order already exists, and before anything is
+        // cancelled or written.
+        $this->approvalGate?->stopIfApprovalIsRequired($cart);
+
         $this->refuseAStoredMethodPaymentOverTheAllowance($cart, $request->paymentModuleId, $composition);
 
         if ($unpaidOrder instanceof Order) {
@@ -166,13 +210,18 @@ readonly class CheckoutPaymentService
             $unpaidOrder->setCancelled($this->dispatcher);
         }
 
+        // The cart of a quote that was ordered before and cancelled since (this very attempt, or a
+        // payment that failed): the new order names the quote in its place.
+        $this->quoteOrderSlot?->releaseFromCancelledOrders($cart);
+
         $newOrder = (new Order())
             ->setDeliveryOrderAddressId($request->deliveryAddressId)
             ->setInvoiceOrderAddressId($request->invoiceAddressId)
             ->setPaymentModuleId($request->paymentModuleId)
             ->setDeliveryModuleId($request->deliveryModuleId)
-            ->setPostage((string) $cart->getPostage())
-            ->setPostageTax($cart->getPostageTax())
+            // A coupon that offers the delivery leaves the cart with no postage (null): the order owes none.
+            ->setPostage((string) ($cart->getPostage() ?? 0))
+            ->setPostageTax((string) ($cart->getPostageTax() ?? 0))
             ->setPostageTaxRuleTitle($cart->getPostageTaxRuleTitle())
             ->setCustomerId($cart->getCustomerId())
             ->setCartId($cart->getId())

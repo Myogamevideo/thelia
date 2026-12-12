@@ -40,6 +40,7 @@ use Thelia\Api\Bridge\Propel\Filter\OrderFilter;
 use Thelia\Api\Bridge\Propel\Filter\PromotionFilter;
 use Thelia\Api\Bridge\Propel\Filter\SearchFilter;
 use Thelia\Api\Bridge\Propel\Validator\GtinConstraint;
+use Thelia\Api\Security\PurchasePriceVoter;
 use Thelia\Api\State\Processor\ProductSaleElementsStockProcessor;
 use Thelia\Domain\Catalog\Product\Identifier\InvalidMpnException;
 use Thelia\Domain\Catalog\Quantity\InvalidQuantityRuleException;
@@ -47,6 +48,7 @@ use Thelia\Domain\Catalog\Quantity\QuantityRule;
 use Thelia\Domain\Catalog\Quantity\QuantityScale;
 use Thelia\Domain\Catalog\Quantity\UnitCode;
 use Thelia\Domain\Catalog\Stock\OutOfStockPolicy;
+use Thelia\Domain\Purchasing\Supplier\OrderingSupplierResolver;
 use Thelia\Model\Map\ProductSaleElementsTableMap;
 use Thelia\Model\ProductSaleElementsQuery;
 
@@ -372,8 +374,8 @@ class ProductSaleElements implements PropelResourceInterface
         Product::GROUP_FRONT_READ_SINGLE,
         Product::GROUP_FRONT_READ,
     ])]
-    #[ApiProperty(description: 'What happens when the combination is asked above its stock: 0 refuse the sale (default), 1 sell without limit, 2 sell up to preorderLimit units below zero.')]
-    #[Choice(choices: [0, 1, 2], groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
+    #[ApiProperty(description: 'What happens when the combination is asked above its stock: 0 refuse the sale (default), 1 sell without limit, 2 sell up to preorderLimit units below zero, 3 sell without limit and, once the order is paid, order from the supplier what brings the stock back to zero (the combination needs a linked supplier, active and still ordered from).')]
+    #[Choice(choices: [0, 1, 2, 3], groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
     #[NotNull(groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
     public ?int $outOfStockPolicy = OutOfStockPolicy::Refuse->value;
 
@@ -410,6 +412,20 @@ class ProductSaleElements implements PropelResourceInterface
     #[ApiProperty(description: 'Stock level at or under which the shop owner is alerted. Null: the shop-wide threshold applies. Never exposed to the front.')]
     #[PositiveOrZero(groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
     public ?float $lowStockThreshold = null;
+
+    #[Groups([
+        self::GROUP_ADMIN_READ,
+        self::GROUP_ADMIN_WRITE,
+        Product::GROUP_ADMIN_WRITE,
+        Product::GROUP_ADMIN_READ_SINGLE,
+    ])]
+    #[ApiProperty(
+        description: 'Unit cost of the combination, in the currency of the shop accounts. Null: not entered, which is not a cost of zero. Never exposed to the front. Needs the right on the purchase prices.',
+        security: 'is_granted("'.PurchasePriceVoter::VIEW.'")',
+        securityPostDenormalize: 'is_granted("'.PurchasePriceVoter::UPDATE.'")',
+    )]
+    #[PositiveOrZero(groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
+    public ?float $purchasePrice = null;
 
     #[Relation(targetResource: Brand::class, relationAlias: 'ManufacturerBrand')]
     #[Groups([
@@ -813,6 +829,18 @@ class ProductSaleElements implements PropelResourceInterface
         return $this;
     }
 
+    public function getPurchasePrice(): ?float
+    {
+        return $this->purchasePrice;
+    }
+
+    public function setPurchasePrice(?float $purchasePrice): self
+    {
+        $this->purchasePrice = $purchasePrice;
+
+        return $this;
+    }
+
     public function getManufacturerBrand(): ?Brand
     {
         return $this->manufacturerBrand;
@@ -908,6 +936,34 @@ class ProductSaleElements implements PropelResourceInterface
      * counted in) never reaches a cart that could not read it. Zero and below are left to
      * #[Positive].
      */
+    /**
+     * Ordering from the supplier at each sale needs a supplier to order from. A combination that
+     * already has this mode keeps it, as the back-office does.
+     */
+    #[Callback(groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
+    public function validateSupplierToOrderFrom(ExecutionContextInterface $context): void
+    {
+        if (OutOfStockPolicy::OrderFromSupplier->value !== $this->outOfStockPolicy) {
+            return;
+        }
+
+        if (null !== $this->id) {
+            $stored = ProductSaleElementsQuery::create()->filterById($this->id)->select('OutOfStockPolicy')->findOne();
+
+            if (null !== $stored && OutOfStockPolicy::OrderFromSupplier->value === (int) $stored) {
+                return;
+            }
+
+            if (null !== (new OrderingSupplierResolver())->forSaleElement($this->id)) {
+                return;
+            }
+        }
+
+        $context->buildViolation('A combination ordered from its supplier at each sale needs a linked supplier that is active and still ordered from.')
+            ->atPath('outOfStockPolicy')
+            ->addViolation();
+    }
+
     #[Callback(groups: [self::GROUP_ADMIN_WRITE, Product::GROUP_ADMIN_WRITE])]
     public function validateQuantityRules(ExecutionContextInterface $context): void
     {

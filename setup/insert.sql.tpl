@@ -144,7 +144,19 @@ INSERT INTO `config` (`id`, `name`, `value`, `secured`, `hidden`, `created_at`, 
 (133, 'credit_outstanding_includes_unshipped', '1', 0, 0, NOW(), NOW()),
 (134, 'search_log_enabled', '1', 0, 0, NOW(), NOW()),
 (135, 'search_log_sample_rate', '100', 0, 0, NOW(), NOW()),
-(136, 'search_log_retention_days', '90', 0, 0, NOW(), NOW())
+(136, 'search_log_retention_days', '90', 0, 0, NOW(), NOW()),
+(137, 'quote_mode', 'disabled', 0, 0, NOW(), NOW()),
+(138, 'quote_validity_days', '30', 0, 0, NOW(), NOW()),
+(139, 'quote_ref_format', 'QUO%08d', 0, 0, NOW(), NOW()),
+(140, 'order_approval_expiry_days', '7', 0, 0, NOW(), NOW()),
+(141, 'order_approval_reminder_hours', '24', 0, 0, NOW(), NOW()),
+(142, 'order_approval_self_approval', '0', 0, 0, NOW(), NOW()),
+(143, 'dashboard_low_stock_limit', '5', 0, 0, NOW(), NOW()),
+(144, 'supplier_order_ref_format', 'PO%08d', 0, 0, NOW(), NOW()),
+(145, 'replenishment_forecast_days', '90', 0, 0, NOW(), NOW()),
+(146, 'replenishment_coverage_days', '30', 0, 0, NOW(), NOW()),
+(147, 'sales_forecast_mode', 'simple', 0, 0, NOW(), NOW()),
+(148, 'overstock_coverage_days', '180', 0, 0, NOW(), NOW())
 
 ;
 
@@ -926,7 +938,8 @@ INSERT INTO `hook` (`id`, `code`, `type`, `by_module`, `block`, `native`, `activ
 (1530, 'product-association-type.table-row', 2, 0, 0, 1, 1, 1, NOW(), NOW()),
 (1531, 'tag.delete-form', 2, 0, 0, 1, 1, 1, NOW(), NOW()),
 (1532, 'product.combinations-table-header', 2, 0, 0, 1, 1, 1, NOW(), NOW()),
-(1533, 'product.combinations-table-row', 2, 0, 0, 1, 1, 1, NOW(), NOW())
+(1533, 'product.combinations-table-row', 2, 0, 0, 1, 1, 1, NOW(), NOW()),
+(1534, 'main.top-menu-pricing', 2, 0, 1, 1, 1, 1, NOW(), NOW())
 ;
 
 -- Insert pdf hooks
@@ -1016,8 +1029,8 @@ INSERT INTO `customer_group`(`id`, `code`, `position`, `is_default`, `discount`,
 (1, 'default', 1, 1, 0.000000, 1, NOW(), NOW());
 
 INSERT INTO `company_role`(`id`, `code`, `company_id`, `permissions`, `created_at`, `updated_at`) VALUES
-(1, 'company_admin', NULL, '["order.place","order.view_own","order.view_company","address.manage_shared","buyer.manage","company.edit"]', NOW(), NOW()),
-(2, 'buyer', NULL, '["order.place","order.view_own"]', NOW(), NOW()),
+(1, 'company_admin', NULL, '["order.place","order.view_own","order.view_company","address.manage_shared","buyer.manage","company.edit","quote.request"]', NOW(), NOW()),
+(2, 'buyer', NULL, '["order.place","order.view_own","quote.request"]', NOW(), NOW()),
 (3, 'approver', NULL, '["order.view_own","order.view_company","order.approve"]', NOW(), NOW());
 
 INSERT INTO `currency` (`id`, `code`, `isocode_numeric`, `symbol`, `format`, `rate`, `visible`, `position`, `by_default`, `created_at`, `updated_at`)
@@ -2302,7 +2315,11 @@ INSERT INTO resource (`id`, `code`, `created_at`, `updated_at`) VALUES
 (72, 'admin.company', NOW(), NOW()),
 (73, 'admin.order.payment-refund', NOW(), NOW()),
 (74, 'admin.customer.credit', NOW(), NOW()),
-(75, 'admin.search.log', NOW(), NOW())
+(75, 'admin.search.log', NOW(), NOW()),
+(76, 'admin.quote', NOW(), NOW()),
+(77, 'admin.supplier', NOW(), NOW()),
+(78, 'admin.supplier-order', NOW(), NOW()),
+(79, 'admin.purchase-price', NOW(), NOW())
 ;
 
 INSERT INTO `message` (`id`, `name`, `secured`, `text_layout_file_name`, `text_template_file_name`, `html_layout_file_name`, `html_template_file_name`, `created_at`, `updated_at`) VALUES
@@ -2322,7 +2339,16 @@ INSERT INTO `message` (`id`, `name`, `secured`, `text_layout_file_name`, `text_t
 (14, 'subscription_payment_failed', NULL, NULL, 'subscription_payment_failed.txt', NULL, 'subscription_payment_failed.html', NOW(), NOW()),
 (15, 'subscription_suspended', NULL, NULL, 'subscription_suspended.txt', NULL, 'subscription_suspended.html', NOW(), NOW()),
 (16, 'subscription_cancelled', NULL, NULL, 'subscription_cancelled.txt', NULL, 'subscription_cancelled.html', NOW(), NOW()),
-(17, 'company_invitation', NULL, NULL, 'company_invitation.txt', NULL, 'company_invitation.html', NOW(), NOW())
+(17, 'company_invitation', NULL, NULL, 'company_invitation.txt', NULL, 'company_invitation.html', NOW(), NOW()),
+(18, 'quote_requested', NULL, NULL, 'quote_requested.txt', NULL, 'quote_requested.html', NOW(), NOW()),
+(19, 'quote_sent', NULL, NULL, 'quote_sent.txt', NULL, 'quote_sent.html', NOW(), NOW()),
+(20, 'quote_countered', NULL, NULL, 'quote_countered.txt', NULL, 'quote_countered.html', NOW(), NOW()),
+(21, 'quote_accepted', NULL, NULL, 'quote_accepted.txt', NULL, 'quote_accepted.html', NOW(), NOW()),
+(22, 'quote_rejected', NULL, NULL, 'quote_rejected.txt', NULL, 'quote_rejected.html', NOW(), NOW()),
+(23, 'order_approval_requested', NULL, NULL, 'order_approval_requested.txt', NULL, 'order_approval_requested.html', NOW(), NOW()),
+(24, 'order_approval_decided', NULL, NULL, 'order_approval_decided.txt', NULL, 'order_approval_decided.html', NOW(), NOW()),
+(25, 'order_approval_reminder', NULL, NULL, 'order_approval_reminder.txt', NULL, 'order_approval_reminder.html', NOW(), NOW()),
+(26, 'supplier_order', NULL, NULL, 'supplier_order.txt', NULL, 'supplier_order.html', NOW(), NOW())
 ;
 
 /**
@@ -2442,7 +2468,19 @@ INSERT INTO `config_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `pos
     (133, '{{ locale }}', {{ intl('Whether an order not invoiced nor shipped yet counts in the outstanding of a customer (1 = yes, 0 = no)', locale) }}, NULL, NULL, NULL),
     (134, '{{ locale }}', {{ intl('Keep a log of the searches of the shop (1 = yes, 0 = no)', locale) }}, NULL, NULL, NULL),
     (135, '{{ locale }}', {{ intl('Share of the searches written in the search log, in percent (100 = all)', locale) }}, NULL, NULL, NULL),
-    (136, '{{ locale }}', {{ intl('Days a search stays in the search log before the maintenance purge removes it', locale) }}, NULL, NULL, NULL){% if not loop.last %},{% endif %}
+    (136, '{{ locale }}', {{ intl('Days a search stays in the search log before the maintenance purge removes it', locale) }}, NULL, NULL, NULL),
+    (137, '{{ locale }}', {{ intl('How buyers ask for quotes: disabled (no quote), alongside (a quote or an immediate order) or only (an order only through a quote)', locale) }}, NULL, NULL, NULL),
+    (138, '{{ locale }}', {{ intl('Days a quote stays valid after it is sent (30 when invalid)', locale) }}, NULL, NULL, NULL),
+    (139, '{{ locale }}', {{ intl('Format of the reference of a quote, a printf pattern for its sequence number (QUO%08d when invalid)', locale) }}, NULL, NULL, NULL),
+    (140, '{{ locale }}', {{ intl('Days a pending order approval request waits for a decision before it expires (7 when invalid)', locale) }}, NULL, NULL, NULL),
+    (141, '{{ locale }}', {{ intl('Hours before the expiry of a pending order approval request at which the approvers are reminded (0 for no reminder)', locale) }}, NULL, NULL, NULL),
+    (142, '{{ locale }}', {{ intl('Let a buyer who may approve orders approve their own requests (1) or not (0)', locale) }}, NULL, NULL, NULL),
+    (143, '{{ locale }}', {{ intl('Number of products the dashboard lists as running low on stock, from 0 to 100 (5 when invalid)', locale) }}, NULL, NULL, NULL),
+    (144, '{{ locale }}', {{ intl('Format of the reference of a supplier order, a printf pattern for its sequence number (PO%08d when invalid)', locale) }}, NULL, NULL, NULL),
+    (145, '{{ locale }}', {{ intl('Days of past sales the replenishment forecast averages (90 when invalid)', locale) }}, NULL, NULL, NULL),
+    (146, '{{ locale }}', {{ intl('Days of sales a replenishment order covers after its delivery (30 when invalid)', locale) }}, NULL, NULL, NULL),
+    (147, '{{ locale }}', {{ intl('How the replenishment forecasts the sales: simple (the average of the last days) or seasonal (the same period a year earlier, scaled by the trend), simple when invalid', locale) }}, NULL, NULL, NULL),
+    (148, '{{ locale }}', {{ intl('Days of forecast sales a stock may cover before the overstock report lists it (180 when invalid)', locale) }}, NULL, NULL, NULL){% if not loop.last %},{% endif %}
 
 {% endfor %}
 ;
@@ -3228,7 +3266,8 @@ INSERT INTO `hook_i18n` (`id`, `locale`, `title`, `chapo`, `description`) VALUES
     (1530, '{{ locale }}', {{ intl('Product association type - table row', locale) }}, NULL, NULL),
     (1531, '{{ locale }}', {{ intl('Tag - delete form', locale) }}, NULL, NULL),
     (1532, '{{ locale }}', {{ intl('Product - combinations table header', locale) }}, NULL, NULL),
-    (1533, '{{ locale }}', {{ intl('Product - combinations table row', locale) }}, NULL, NULL){% if not loop.last %},{% endif %}
+    (1533, '{{ locale }}', {{ intl('Product - combinations table row', locale) }}, NULL, NULL),
+    (1534, '{{ locale }}', {{ intl('Main - top menu pricing', locale) }}, NULL, NULL){% if not loop.last %},{% endif %}
 
 {% endfor %}
 ;
@@ -4201,7 +4240,11 @@ INSERT INTO `resource_i18n` (`id`, `locale`, `title`, `chapo`, `description`, `p
     (72, '{{ locale }}', {{ intl('Companies', locale) }}, NULL, NULL, NULL),
     (73, '{{ locale }}', {{ intl('Order payment refund', locale) }}, NULL, NULL, NULL),
     (74, '{{ locale }}', {{ intl('Customer credit', locale) }}, NULL, NULL, NULL),
-    (75, '{{ locale }}', {{ intl('Search log', locale) }}, NULL, NULL, NULL){% if not loop.last %},{% endif %}
+    (75, '{{ locale }}', {{ intl('Search log', locale) }}, NULL, NULL, NULL),
+    (76, '{{ locale }}', {{ intl('Quotes', locale) }}, NULL, NULL, NULL),
+    (77, '{{ locale }}', {{ intl('Suppliers', locale) }}, NULL, NULL, NULL),
+    (78, '{{ locale }}', {{ intl('Supplier orders', locale) }}, NULL, NULL, NULL),
+    (79, '{{ locale }}', {{ intl('Purchase prices and margins', locale) }}, NULL, NULL, NULL){% if not loop.last %},{% endif %}
 
 {% endfor %}
 ;
@@ -4225,7 +4268,16 @@ INSERT INTO `message_i18n` (`id`, `locale`, `title`, `subject`, `text_message`, 
     (14, '{{ locale }}', {{ intl('Message sent to the customer when the charge of an installment of its subscription fails', locale) }}, {{ intl('Payment failed for your subscription {{ subscription_ref }} on {{ config("store_name") }}', locale) }}, NULL, NULL),
     (15, '{{ locale }}', {{ intl('Message sent to the customer, and to the shop, when a subscription is suspended', locale) }}, {{ intl('{% if recipient == "shop" %}Subscription {{ subscription_ref }} suspended after {{ failure_count }} failed charges{% else %}Your subscription {{ subscription_ref }} on {{ config("store_name") }} is suspended{% endif %}', locale) }}, NULL, NULL),
     (16, '{{ locale }}', {{ intl('Message sent to the customer when a subscription is cancelled', locale) }}, {{ intl('Your subscription {{ subscription_ref }} on {{ config("store_name") }} is cancelled', locale) }}, NULL, NULL),
-    (17, '{{ locale }}', {{ intl('Invitation to join a company, sent to the person invited', locale) }}, {{ intl('Join {{ company_name }} on {{ config("store_name") }}', locale) }}, NULL, NULL){% if not loop.last %},{% endif %}
+    (17, '{{ locale }}', {{ intl('Invitation to join a company, sent to the person invited', locale) }}, {{ intl('Join {{ company_name }} on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (18, '{{ locale }}', {{ intl('Message sent to the shop managers when a buyer asks for a quote', locale) }}, {{ intl('New quote request {{ quote_ref }} on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (19, '{{ locale }}', {{ intl('Message sent to the customer when the shop sends a quote', locale) }}, {{ intl('Your quote {{ quote_ref }} on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (20, '{{ locale }}', {{ intl('Message sent to the shop managers when a buyer counters a quote', locale) }}, {{ intl('Counter-proposal on quote {{ quote_ref }} on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (21, '{{ locale }}', {{ intl('Message sent to the shop managers when a buyer accepts a quote', locale) }}, {{ intl('Quote {{ quote_ref }} accepted on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (22, '{{ locale }}', {{ intl('Message sent to the shop managers when a buyer turns a quote down', locale) }}, {{ intl('Quote {{ quote_ref }} rejected on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (23, '{{ locale }}', {{ intl('Order approval request sent to the approvers of a company', locale) }}, {{ intl('Order approval requested by {{ requester_name }} on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (24, '{{ locale }}', {{ intl('Decision on an order approval request, sent to the buyer who asked', locale) }}, {{ intl('{% if status == "accepted" %}Your order on {{ config("store_name") }} is approved{% elseif status == "rejected" %}Your order on {{ config("store_name") }} is declined{% else %}Your order approval request on {{ config("store_name") }} is closed{% endif %}', locale) }}, NULL, NULL),
+    (25, '{{ locale }}', {{ intl('Reminder sent to the approvers of a company before an order approval request expires', locale) }}, {{ intl('An order approval request expires soon on {{ config("store_name") }}', locale) }}, NULL, NULL),
+    (26, '{{ locale }}', {{ intl('Purchase order sent to a supplier', locale) }}, {{ intl('Purchase order {{ supplier_order_ref }} from {{ config("store_name") }}', locale) }}, NULL, NULL){% if not loop.last %},{% endif %}
 
 {% endfor %}
 ;

@@ -97,14 +97,13 @@ final class AbstractCrudControllerTokenTest extends TestCase
         self::assertSame([], $this->deprecations);
     }
 
-    public function testAToggleWithTheTokenInTheUrlIsAppliedWithADeprecation(): void
+    public function testAToggleWithTheTokenInTheUrlIsRefused(): void
     {
         $request = $this->request(query: ['_token' => self::TOKEN]);
 
-        $response = $this->controller($request)->setToggleVisibilityAction($this->dispatcherExpecting(1));
+        $response = $this->controller($request)->setToggleVisibilityAction($this->dispatcherExpecting(0));
 
-        self::assertSame(Response::HTTP_OK, $response?->getStatusCode());
-        self::assertCount(1, $this->deprecations);
+        self::assertSame(Response::HTTP_FORBIDDEN, $response?->getStatusCode());
     }
 
     public function testAPositionChangeWithoutTokenIsRefused(): void
@@ -137,15 +136,14 @@ final class AbstractCrudControllerTokenTest extends TestCase
         self::assertSame('list', $response->getContent());
     }
 
-    public function testAPositionChangeWithTheTokenInTheUrlIsAppliedWithADeprecation(): void
+    public function testAPositionChangeWithTheTokenInTheUrlIsRefused(): void
     {
         $request = $this->request(query: ['mode' => 'up', '_token' => self::TOKEN]);
 
-        $response = $this->controller($request)->updatePositionAction($request, $this->dispatcherExpecting(1));
+        $response = $this->controller($request)->updatePositionAction($request, $this->dispatcherExpecting(0));
 
         self::assertInstanceOf(Response::class, $response);
-        self::assertSame('list', $response->getContent());
-        self::assertCount(1, $this->deprecations);
+        self::assertSame(Response::HTTP_FORBIDDEN, $response->getStatusCode());
     }
 
     public function testADeletionReadsTheTokenFromTheBody(): void
@@ -161,6 +159,15 @@ final class AbstractCrudControllerTokenTest extends TestCase
     public function testADeletionWithoutTokenIsRefused(): void
     {
         $request = $this->request();
+
+        $response = $this->controller($request)->deleteAction($request, $this->tokenProvider($request), $this->dispatcherExpecting(0), $this->createStub(ParserContext::class));
+
+        self::assertSame(Response::HTTP_BAD_REQUEST, $response->getStatusCode());
+    }
+
+    public function testADeletionWithTheTokenInTheUrlIsRefused(): void
+    {
+        $request = $this->request(query: ['_token' => self::TOKEN]);
 
         $response = $this->controller($request)->deleteAction($request, $this->tokenProvider($request), $this->dispatcherExpecting(0), $this->createStub(ParserContext::class));
 

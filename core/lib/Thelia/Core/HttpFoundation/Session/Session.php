@@ -34,6 +34,7 @@ use Thelia\Model\Customer;
 use Thelia\Model\Lang;
 use Thelia\Model\Order;
 use Thelia\Model\OrderQuery;
+use Thelia\Tools\TokenProvider;
 use Thelia\Tools\URL;
 
 class Session extends BaseSession
@@ -186,7 +187,9 @@ class Session extends BaseSession
     public function setCustomerUser(?UserInterface $user): static
     {
         if (null !== $user) {
-            $this->renewIdOnAuthentication($this->getCustomerUser(), $user);
+            // An admin already signed in on this browser owns the form token: a customer logging in
+            // on the storefront in another tab must not void the back office forms open in the first.
+            $this->renewIdOnAuthentication($this->getCustomerUser(), $user, keepFormToken: null !== $this->getAdminUser());
         }
 
         $this->set('thelia.customer_user', $user);
@@ -249,8 +252,12 @@ class Session extends BaseSession
      * before the login was chosen before anyone was trusted, and may not have been chosen
      * by this browser at all. Refreshing the same user in place (revalidation on every
      * admin request) keeps the id, so parallel requests of that user stay on one session.
+     *
+     * The form token goes with the old id: it holds for the whole session, so one drawn
+     * before the login, or for the previous user of the browser, must not sign the requests
+     * of the user who just logged in.
      */
-    private function renewIdOnAuthentication(mixed $previous, UserInterface $user): void
+    private function renewIdOnAuthentication(mixed $previous, UserInterface $user, bool $keepFormToken = false): void
     {
         if ($previous instanceof UserInterface && $previous->getId() === $user->getId()) {
             return;
@@ -261,6 +268,10 @@ class Session extends BaseSession
         }
 
         $this->migrate();
+
+        if (!$keepFormToken) {
+            $this->remove(TokenProvider::SESSION_KEY);
+        }
     }
 
     public function getAdminUser(): mixed
