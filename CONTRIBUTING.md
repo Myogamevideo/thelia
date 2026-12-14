@@ -37,13 +37,40 @@ ddev exec composer phpstan    # static analysis
 ddev exec composer test       # PHPUnit suites: unit, integration, api, http-flexy, http-backoffice
 ```
 
-`composer ci` runs the three in order. The continuous integration workflow runs them again on your pull request.
+`composer ci` runs the three in order. The continuous integration workflow runs them again on your pull request, on PHP 8.3, 8.4 and 8.5.
+
+There, the integration tests run in three parallel jobs. To replay one part locally, for example the second:
+
+```bash
+ddev exec 'composer test:integration -- $(php bin/test-shard tests/Integration 2 3)'
+```
+
+To get the test result sooner while you work, `composer test:parallel` plays the same five suites on several processes at once, each on its own database (`test_1`, `test_2`, ...), and prints one line per work unit and the totals. On two processes the tests take about half the time; each process more needs a CPU core and the memory of one more test run. `--processes=N` sets the number of processes (default: 4 at most, one per core), `--no-prepare` reuses the databases of the previous run, and `--dry-run` lists the work units without running anything. `composer test` remains the reference: run it before you open a pull request.
 
 Write commit messages in English, in the imperative, with a type prefix, for example `fix: prevent double tax on free shipping`. Keep one concern per commit.
 
 Each pull request also gets an evidence report (tests seen failing without the change, public surface changes, new duplicated code) and a review tier label. Neither blocks the merge for now.
 
 Maintainers merge through the merge queue: it replays the checks on top of the latest `main`, so a pull request does not need to be rebased by hand before it is merged.
+
+## Writing tests
+
+The suites, from the cheapest to the most expensive test (orders of magnitude measured on `main`):
+
+- `unit` (`tests/Unit`): plain PHP objects, no kernel and no database. Under 1 ms per test.
+- `integration` (`tests/Integration`): the kernel and the test database, usually through `Thelia\Test\IntegrationTestCase`. About 0.1 s per test.
+- `api` (`tests/Api`): HTTP requests to the API, through `Thelia\Test\ApiTestCase`. About 0.15 s per test.
+- `http-flexy` and `http-backoffice` (`tests/Http`): front office and back office pages. About 0.3 s per test.
+
+Prove a business rule once, at the lowest level that can prove it: a unit test when the rule reads neither the database nor the container, an integration test otherwise. The levels above do not replay the rule.
+
+- An API test checks the HTTP contract: status code, shape of the response, access rights, and one refusal per route.
+- An HTTP test checks the wiring and the rendering: the page displays, the form posts with its CSRF token, the redirect goes where it should. Write one nominal path and one refusal per screen.
+- A data provider lists equivalence classes, not the cartesian product of the inputs. The same invariant over N values is one test with a loop.
+- Do not test a getter, a constant or the default value of a DTO.
+- A test that takes more than a second says why in a comment, for example a real timeout or real concurrency.
+
+Before adding a test, look for the one that already proves the rule and extend it. The evidence report on your pull request shows how many test methods you add or remove at each level.
 
 ## Mutation testing
 

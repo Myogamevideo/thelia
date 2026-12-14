@@ -5,10 +5,7 @@ return [
     Lexik\Bundle\JWTAuthenticationBundle\LexikJWTAuthenticationBundle::class => ['all' => true],
     Liip\ImagineBundle\LiipImagineBundle::class => ['all' => true],
     Nelmio\CorsBundle\NelmioCorsBundle::class => ['all' => true],
-    // Required by the TheliaCMS module, which this repository installs as a development
-    // package: registered in every environment when installed, so the module builds in prod,
-    // and left out of an install without the development packages.
-    OpenStudio\PageBuilderBundle\OpenStudioPageBuilderBundle::class => ['all' => class_exists(OpenStudio\PageBuilderBundle\OpenStudioPageBuilderBundle::class)],
+    OpenStudio\PageBuilderBundle\OpenStudioPageBuilderBundle::class => ['all' => false],
     Symfony\Bundle\DebugBundle\DebugBundle::class => ['dev' => true],
     Symfony\Bundle\FrameworkBundle\FrameworkBundle::class => ['all' => true],
     Symfony\Bundle\MonologBundle\MonologBundle::class => ['all' => true],
@@ -23,4 +20,8 @@ return [
     Twig\Extra\TwigExtraBundle\TwigExtraBundle::class => ['all' => true],
     BackOfficeDefaultTwigBundle\BackOfficeDefaultTwigBundle::class => ['all' => true],
     FlexyBundle\FlexyBundle::class => ['all' => true],
+    OpenStudio\UxShowcaseBundle\OpenStudioUxShowcaseBundle::class => ['dev' => true, 'test' => true],
+    Symfonycasts\SassBundle\SymfonycastsSassBundle::class => ['all' => true],
+    TalesFromADev\Twig\Extra\Tailwind\Bridge\Symfony\Bundle\TalesFromADevTwigExtraTailwindBundle::class => ['all' => true],
+    Symfonycasts\TailwindBundle\SymfonycastsTailwindBundle::class => ['all' => true],
 ];
